@@ -1,4 +1,4 @@
-// Package link implements the execution peer of Device Link v1.
+// Package link implements the execution peer of Device Link (v1 read/exec and v2 remote).
 package link
 
 import (
@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	ReadProtocol = buildinfo.ReadProtocol
-	ExecProtocol = buildinfo.ExecProtocol
+	ReadProtocol   = buildinfo.ReadProtocol
+	ExecProtocol   = buildinfo.ExecProtocol
+	RemoteProtocol = buildinfo.RemoteProtocol
 
 	opRegister = "link.register"
 	opAgents   = "/api/agents"
@@ -20,7 +21,38 @@ const (
 	opCancel   = "/api/tools/cancel"
 	opStatus   = "/api/tools/status"
 
+	// Phase 2: Telemetry, sessions, kill-switch, file transfer, remote desktop, Linux SSH.
+	opDeviceStatus     = "/api/device/status"
+	opRemoteSessions   = "/api/remote/sessions"
+	opRemoteKick       = "/api/remote/kick"
+	opTransferDescribe = "/api/transfer/describe"
+	opTransferList     = "/api/transfer/list"
+	opTransferUpload   = "/api/transfer/upload"
+	opTransferDownload = "/api/transfer/download"
+	opDesktopDescribe  = "/api/remote/desktop/describe"
+	opDesktopOpen      = "/api/remote/desktop/open"
+	opDesktopClose     = "/api/remote/desktop/close"
+	opSSHDescribe      = "/api/remote/ssh/describe"
+	opSSHOpen          = "/api/remote/ssh/open"
+	opSSHClose         = "/api/remote/ssh/close"
+
+	// Phase 3: Remote Browser Use.
+	opBrowserDescribe     = "/api/browser/describe"
+	opBrowserOpen         = "/api/browser/open"
+	opBrowserExecute      = "/api/browser/execute"
+	opBrowserCancel       = "/api/browser/cancel"
+	opBrowserEndLease     = "/api/browser/end-lease"
+	opBrowserCloseSession = "/api/browser/close-session"
+
+	// Phase 4: Remote Computer Use.
+	opComputerDescribe  = "/api/computer/describe"
+	opComputerAcquire   = "/api/computer/acquire"
+	opComputerCall      = "/api/computer/call"
+	opComputerRelease   = "/api/computer/release"
+	opComputerInterrupt = "/api/computer/interrupt"
+
 	maxInvokePayloadBytes = 32 << 10
+	maxRemotePayloadBytes = 256 << 10
 	maxInFlightRequests   = 256
 )
 
@@ -56,6 +88,20 @@ type callRefPayload struct {
 	RunID       string `json:"runId"`
 	ToolCallID  string `json:"toolCallId"`
 	WorkspaceID string `json:"workspaceId"`
+}
+
+type sessionIDPayload struct {
+	SessionID string `json:"sessionId"`
+}
+
+type kickPayload struct {
+	SessionID string `json:"sessionId,omitempty"`
+	All       bool   `json:"all,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+type interruptPayload struct {
+	Reason string `json:"reason,omitempty"`
 }
 
 // DeviceEntry represents a paired device row returned by Gateway /api/devices.

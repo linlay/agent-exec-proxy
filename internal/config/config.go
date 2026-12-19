@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/linlay/agent-exec-proxy/internal/jsonutil"
@@ -34,7 +37,30 @@ const (
 	SandboxPolicyRequired     = "required"
 	SandboxPolicyBestEffort   = "best_effort"
 	SandboxPolicyOff          = "off"
+
+	TransferScopeWorkspaceOnly = "workspace_only"
+	TransferScopeTransferBox   = "transfer_box"
+	TransferScopeCustomRoots   = "custom_roots"
+
+	DefaultTransferMaxFileBytes int64 = 2 << 30 // 2 GiB
+	MaxTransferMaxFileBytes     int64 = 10 << 30
+	DefaultDesktopSessionMins         = 30
+	MaxDesktopSessionMins             = 120
+	DefaultSSHSessionMins             = 30
+	MaxSSHSessionMins                 = 120
+	DefaultSSHConcurrency             = 2
+	MaxSSHConcurrency                 = 8
+	DefaultComputerSessionMins        = 30
+	MaxComputerSessionMins            = 120
+	DefaultConsentTimeoutSecs         = 30
+	MaxConsentTimeoutSecs             = 120
+
+	SSHModeSSHD = "sshd"
+	SSHModePTY  = "pty"
+	SSHModeBoth = "both"
 )
+
+var unixUsernamePattern = regexp.MustCompile(`^[a-z_][a-z0-9._-]{0,31}$`)
 
 type Config struct {
 	GatewayURL      string          `json:"gatewayUrl"`
@@ -102,8 +128,10 @@ type ReceiptConfig struct {
 	TTLHours int `json:"ttlHours,omitempty"`
 }
 
-// RemoteConfig holds Phase 2-4 capability toggles (all disabled by default in Phase 1).
+// RemoteConfig holds Phase 2-4 capability policies. Every capability defaults to disabled
+// and requires explicit opt-in plus session-level user consent or a time-bounded grant.
 type RemoteConfig struct {
+	Consent      ConsentConfig      `json:"consent,omitempty"`
 	Telemetry    TelemetryConfig    `json:"telemetry,omitempty"`
 	Desktop      DesktopConfig      `json:"desktop,omitempty"`
 	FileTransfer FileTransferConfig `json:"fileTransfer,omitempty"`
@@ -112,38 +140,54 @@ type RemoteConfig struct {
 	ComputerUse  ComputerUseConfig  `json:"computerUse,omitempty"`
 }
 
+type ConsentConfig struct {
+	RequireExplicitGrant *bool `json:"requireExplicitGrant,omitempty"`
+	TimeoutSeconds       int   `json:"timeoutSeconds,omitempty"`
+}
+
 type TelemetryConfig struct {
 	Enabled bool `json:"enabled"`
 }
 
 type DesktopConfig struct {
-	ViewEnabled       bool `json:"viewEnabled"`
-	ControlEnabled    bool `json:"controlEnabled"`
-	ClipboardEnabled  bool `json:"clipboardEnabled"`
-	MaxSessionMinutes int  `json:"maxSessionMinutes,omitempty"`
+	ViewEnabled       bool   `json:"viewEnabled"`
+	ControlEnabled    bool   `json:"controlEnabled"`
+	ClipboardEnabled  bool   `json:"clipboardEnabled"`
+	RFBAddress        string `json:"rfbAddress,omitempty"`
+	MaxSessionMinutes int    `json:"maxSessionMinutes,omitempty"`
 }
 
 type FileTransferConfig struct {
-	UploadEnabled   bool   `json:"uploadEnabled"`
-	DownloadEnabled bool   `json:"downloadEnabled"`
-	Scope           string `json:"scope,omitempty"`
+	UploadEnabled   bool     `json:"uploadEnabled"`
+	DownloadEnabled bool     `json:"downloadEnabled"`
+	Scope           string   `json:"scope,omitempty"`
+	TransferBoxDir  string   `json:"transferBoxDir,omitempty"`
+	CustomRoots     []string `json:"customRoots,omitempty"`
+	MaxFileBytes    int64    `json:"maxFileBytes,omitempty"`
 }
 
 type SSHConfig struct {
 	Enabled           bool     `json:"enabled"`
+	Mode              string   `json:"mode,omitempty"`
+	SSHDAddress       string   `json:"sshdAddress,omitempty"`
 	AllowedUsers      []string `json:"allowedUsers,omitempty"`
 	AllowRoot         bool     `json:"allowRoot"`
 	MaxSessionMinutes int      `json:"maxSessionMinutes,omitempty"`
+	MaxConcurrency    int      `json:"maxConcurrency,omitempty"`
 }
 
 type BrowserConfig struct {
-	Enabled     bool   `json:"enabled"`
-	HeadlessDir string `json:"headlessDir,omitempty"`
+	Enabled           bool   `json:"enabled"`
+	HeadlessDir       string `json:"headlessDir,omitempty"`
+	ChromeBridge      bool   `json:"chromeBridge"`
+	MaxSessionMinutes int    `json:"maxSessionMinutes,omitempty"`
 }
 
 type ComputerUseConfig struct {
-	Enabled     bool     `json:"enabled"`
-	AllowedApps []string `json:"allowedApps,omitempty"`
+	Enabled           bool     `json:"enabled"`
+	AllowedApps       []string `json:"allowedApps,omitempty"`
+	BlockedApps       []string `json:"blockedApps,omitempty"`
+	MaxSessionMinutes int      `json:"maxSessionMinutes,omitempty"`
 }
 
 // LoadOptions controls strictness for serve/check vs onboarding management commands.
@@ -199,8 +243,29 @@ func (c Config) ExecEnabled() bool {
 	return c.Exec.Enabled
 }
 
+func (c Config) DesktopEnabled() bool {
+	return c.Remote.Desktop.ViewEnabled || c.Remote.Desktop.ControlEnabled
+}
+
+func (c Config) TransferEnabled() bool {
+	return c.Remote.FileTransfer.UploadEnabled || c.Remote.FileTransfer.DownloadEnabled
+}
+
+func (c Config) WantsRemoteProtocol() bool {
+	return c.Remote.Telemetry.Enabled ||
+		c.DesktopEnabled() ||
+		c.TransferEnabled() ||
+		c.Remote.SSH.Enabled ||
+		c.Remote.Browser.Enabled ||
+		c.Remote.ComputerUse.Enabled
+}
+
 func (c Config) WantsExecProtocol() bool {
-	return c.WriteEnabled() || c.ExecEnabled()
+	return c.WriteEnabled() || c.ExecEnabled() || c.WantsRemoteProtocol()
+}
+
+func (c Config) ConsentRequired() bool {
+	return c.Remote.Consent.RequireExplicitGrant == nil || *c.Remote.Consent.RequireExplicitGrant
 }
 
 func (c *Config) ApplyDefaultsAndValidate(configPath string, opts LoadOptions) error {
@@ -278,7 +343,7 @@ func (c *Config) ApplyDefaultsAndValidate(configPath string, opts LoadOptions) e
 	if err := c.applyToolDefaultsAndValidate(); err != nil {
 		return err
 	}
-	return c.validateFutureRemoteToggles()
+	return c.applyRemoteDefaultsAndValidate()
 }
 
 func (a *AuthConfig) applyDefaultsAndValidate() error {
@@ -405,21 +470,165 @@ func (c *Config) applyToolDefaultsAndValidate() error {
 	return nil
 }
 
-func (c Config) validateFutureRemoteToggles() error {
-	if c.Remote.Desktop.ViewEnabled || c.Remote.Desktop.ControlEnabled || c.Remote.Desktop.ClipboardEnabled {
-		return errors.New("remote.desktop is scheduled for Phase 2 and cannot be enabled yet")
+func (c *Config) applyRemoteDefaultsAndValidate() error {
+	// Consent policy.
+	if c.Remote.Consent.TimeoutSeconds == 0 {
+		c.Remote.Consent.TimeoutSeconds = DefaultConsentTimeoutSecs
 	}
-	if c.Remote.FileTransfer.UploadEnabled || c.Remote.FileTransfer.DownloadEnabled {
-		return errors.New("remote.fileTransfer is scheduled for Phase 2 and cannot be enabled yet")
+	if c.Remote.Consent.TimeoutSeconds < 5 || c.Remote.Consent.TimeoutSeconds > MaxConsentTimeoutSecs {
+		return fmt.Errorf("remote.consent.timeoutSeconds must be between 5 and %d", MaxConsentTimeoutSecs)
 	}
-	if c.Remote.SSH.Enabled || c.Remote.SSH.AllowRoot {
-		return errors.New("remote.ssh is scheduled for Phase 2 (Linux) and cannot be enabled yet")
+
+	// Desktop remote control.
+	if c.Remote.Desktop.ControlEnabled && !c.Remote.Desktop.ViewEnabled {
+		c.Remote.Desktop.ViewEnabled = true
 	}
-	if c.Remote.Browser.Enabled {
-		return errors.New("remote.browser is scheduled for Phase 3 and cannot be enabled yet")
+	if c.Remote.Desktop.MaxSessionMinutes == 0 {
+		c.Remote.Desktop.MaxSessionMinutes = DefaultDesktopSessionMins
 	}
-	if c.Remote.ComputerUse.Enabled {
-		return errors.New("remote.computerUse is scheduled for Phase 4 and cannot be enabled yet")
+	if c.Remote.Desktop.MaxSessionMinutes < 1 || c.Remote.Desktop.MaxSessionMinutes > MaxDesktopSessionMins {
+		return fmt.Errorf("remote.desktop.maxSessionMinutes must be between 1 and %d", MaxDesktopSessionMins)
+	}
+	if c.Remote.Desktop.RFBAddress != "" {
+		if err := validateLoopbackAddress(c.Remote.Desktop.RFBAddress, "remote.desktop.rfbAddress"); err != nil {
+			return err
+		}
+	}
+
+	// Bidirectional file transfer.
+	if c.Remote.FileTransfer.Scope == "" {
+		c.Remote.FileTransfer.Scope = TransferScopeWorkspaceOnly
+	}
+	if !slices.Contains([]string{TransferScopeWorkspaceOnly, TransferScopeTransferBox, TransferScopeCustomRoots}, c.Remote.FileTransfer.Scope) {
+		return errors.New("remote.fileTransfer.scope must be workspace_only, transfer_box, or custom_roots")
+	}
+	if c.Remote.FileTransfer.MaxFileBytes == 0 {
+		c.Remote.FileTransfer.MaxFileBytes = DefaultTransferMaxFileBytes
+	}
+	if c.Remote.FileTransfer.MaxFileBytes < 1024 || c.Remote.FileTransfer.MaxFileBytes > MaxTransferMaxFileBytes {
+		return errors.New("remote.fileTransfer.maxFileBytes must be between 1 KiB and 10 GiB")
+	}
+	if c.Remote.FileTransfer.TransferBoxDir != "" {
+		if err := c.validateExternalRootDir(c.Remote.FileTransfer.TransferBoxDir, "remote.fileTransfer.transferBoxDir"); err != nil {
+			return err
+		}
+	}
+	if c.Remote.FileTransfer.Scope == TransferScopeTransferBox && c.TransferEnabled() && c.Remote.FileTransfer.TransferBoxDir == "" {
+		return errors.New("remote.fileTransfer.transferBoxDir is required when scope is transfer_box")
+	}
+	if c.Remote.FileTransfer.Scope == TransferScopeCustomRoots && c.TransferEnabled() && len(c.Remote.FileTransfer.CustomRoots) == 0 {
+		return errors.New("remote.fileTransfer.customRoots must be non-empty when scope is custom_roots")
+	}
+	for i, rootDir := range c.Remote.FileTransfer.CustomRoots {
+		if err := c.validateExternalRootDir(rootDir, fmt.Sprintf("remote.fileTransfer.customRoots[%d]", i)); err != nil {
+			return err
+		}
+	}
+
+	// Linux authorized SSH / PTY.
+	if c.Remote.SSH.Mode == "" {
+		c.Remote.SSH.Mode = SSHModeBoth
+	}
+	if !slices.Contains([]string{SSHModeSSHD, SSHModePTY, SSHModeBoth}, c.Remote.SSH.Mode) {
+		return errors.New("remote.ssh.mode must be sshd, pty, or both")
+	}
+	if c.Remote.SSH.SSHDAddress == "" {
+		c.Remote.SSH.SSHDAddress = "127.0.0.1:22"
+	} else if err := validateLoopbackAddress(c.Remote.SSH.SSHDAddress, "remote.ssh.sshdAddress"); err != nil {
+		return err
+	}
+	if c.Remote.SSH.MaxSessionMinutes == 0 {
+		c.Remote.SSH.MaxSessionMinutes = DefaultSSHSessionMins
+	}
+	if c.Remote.SSH.MaxSessionMinutes < 1 || c.Remote.SSH.MaxSessionMinutes > MaxSSHSessionMins {
+		return fmt.Errorf("remote.ssh.maxSessionMinutes must be between 1 and %d", MaxSSHSessionMins)
+	}
+	if c.Remote.SSH.MaxConcurrency == 0 {
+		c.Remote.SSH.MaxConcurrency = DefaultSSHConcurrency
+	}
+	if c.Remote.SSH.MaxConcurrency < 1 || c.Remote.SSH.MaxConcurrency > MaxSSHConcurrency {
+		return fmt.Errorf("remote.ssh.maxConcurrency must be between 1 and %d", MaxSSHConcurrency)
+	}
+	if c.Remote.SSH.AllowRoot {
+		return errors.New("remote.ssh.allowRoot is forbidden; only non-root whitelisted users are permitted")
+	}
+	if c.Remote.SSH.Enabled {
+		if len(c.Remote.SSH.AllowedUsers) == 0 {
+			return errors.New("remote.ssh.allowedUsers must list at least one non-root Linux user when remote.ssh.enabled is true")
+		}
+		for _, u := range c.Remote.SSH.AllowedUsers {
+			if u == "root" || !unixUsernamePattern.MatchString(u) {
+				return fmt.Errorf("invalid or forbidden remote.ssh.allowedUsers entry %q", u)
+			}
+		}
+	}
+
+	// Phase 3: Remote Browser Use.
+	if c.Remote.Browser.MaxSessionMinutes == 0 {
+		c.Remote.Browser.MaxSessionMinutes = DefaultDesktopSessionMins
+	}
+	if c.Remote.Browser.MaxSessionMinutes < 1 || c.Remote.Browser.MaxSessionMinutes > MaxDesktopSessionMins {
+		return fmt.Errorf("remote.browser.maxSessionMinutes must be between 1 and %d", MaxDesktopSessionMins)
+	}
+	if c.Remote.Browser.HeadlessDir != "" {
+		if err := c.validateExternalRootDir(c.Remote.Browser.HeadlessDir, "remote.browser.headlessDir"); err != nil {
+			return err
+		}
+	}
+	if c.Remote.Browser.Enabled && c.Remote.Browser.HeadlessDir == "" && !c.Remote.Browser.ChromeBridge {
+		return errors.New("remote.browser.enabled requires headlessDir or chromeBridge")
+	}
+
+	// Phase 4: Remote Computer Use.
+	if c.Remote.ComputerUse.MaxSessionMinutes == 0 {
+		c.Remote.ComputerUse.MaxSessionMinutes = DefaultComputerSessionMins
+	}
+	if c.Remote.ComputerUse.MaxSessionMinutes < 1 || c.Remote.ComputerUse.MaxSessionMinutes > MaxComputerSessionMins {
+		return fmt.Errorf("remote.computerUse.maxSessionMinutes must be between 1 and %d", MaxComputerSessionMins)
+	}
+	for _, app := range c.Remote.ComputerUse.AllowedApps {
+		if !jsonutil.ValidText(app, 128) {
+			return fmt.Errorf("invalid remote.computerUse.allowedApps entry %q", app)
+		}
+	}
+	for _, app := range c.Remote.ComputerUse.BlockedApps {
+		if !jsonutil.ValidText(app, 128) {
+			return fmt.Errorf("invalid remote.computerUse.blockedApps entry %q", app)
+		}
+	}
+	return nil
+}
+
+func (c Config) validateExternalRootDir(p, field string) error {
+	if err := validateCleanLocalAbsolutePath(p, field); err != nil {
+		return err
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil || isFilesystemRoot(resolved) {
+		return fmt.Errorf("%s must resolve to an existing non-root directory", field)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("%s must be an existing directory", field)
+	}
+	if pathInside(c.StateDir, resolved) || pathInside(resolved, c.StateDir) {
+		return fmt.Errorf("%s must not overlap stateDir", field)
+	}
+	return nil
+}
+
+func validateLoopbackAddress(addr, field string) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%s must be a host:port loopback address", field)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("%s has invalid port", field)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("%s must use a loopback IP (127.0.0.1 or ::1)", field)
 	}
 	return nil
 }

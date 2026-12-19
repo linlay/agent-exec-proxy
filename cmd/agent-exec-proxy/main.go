@@ -25,6 +25,14 @@ func run(args []string) int {
 		return cmdWhoami(args[1:])
 	case "devices":
 		return cmdDevices(args[1:])
+	case "grant":
+		return cmdGrant(args[1:])
+	case "sessions":
+		return cmdSessions(args[1:])
+	case "kick":
+		return cmdKick(args[1:])
+	case "audit":
+		return cmdAudit(args[1:])
 	case "check":
 		return cmdCheck(args[1:])
 	case "doctor":
@@ -56,8 +64,12 @@ Commands:
   logout     Revoke refresh token (if configured) and clear local credentials
   whoami     Display current authenticated account and token status
   devices    Manage authorized controller devices (list | allow | revoke)
+  grant      Manage time-bounded remote capability grants (list | add | revoke)
+  sessions   List live remote sessions from the running local proxy daemon
+  kick       Emergency kill-switch to immediately terminate active remote sessions
+  audit      Inspect sanitized local remote access audit log
   check      Validate configuration and workspace boundaries offline
-  doctor     Run full local diagnostics (config, auth, shell, sandbox, service)
+  doctor     Run full local diagnostics (config, auth, shell, sandbox, remote, service)
   service    Manage OS background service (install | uninstall | start | stop | restart | status)
   serve      Run the execution proxy (foreground or Windows Service)
   status     Show combined proxy configuration, identity, and service status

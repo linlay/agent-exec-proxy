@@ -4,12 +4,13 @@ package buildinfo
 import "runtime"
 
 const (
-	ReadProtocol = "workspace-read-v1"
-	ExecProtocol = "workspace-exec-v1"
+	ReadProtocol   = "workspace-read-v1"
+	ExecProtocol   = "workspace-exec-v1"
+	RemoteProtocol = "workspace-remote-v2"
 )
 
 var (
-	Version   = "0.2.0-dev"
+	Version   = "0.3.0-dev"
 	Commit    = "unknown"
 	BuildTime = "unknown"
 )
@@ -32,6 +33,6 @@ func Current() Info {
 		GoVersion: runtime.Version(),
 		GOOS:      runtime.GOOS,
 		GOARCH:    runtime.GOARCH,
-		Protocols: []string{ReadProtocol, ExecProtocol},
+		Protocols: []string{ReadProtocol, ExecProtocol, RemoteProtocol},
 	}
 }

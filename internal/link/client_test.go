@@ -4,12 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,8 +24,15 @@ import (
 
 	"github.com/linlay/agent-exec-proxy/internal/capability"
 	"github.com/linlay/agent-exec-proxy/internal/config"
+	"github.com/linlay/agent-exec-proxy/internal/consent"
+	"github.com/linlay/agent-exec-proxy/internal/desktop"
 	"github.com/linlay/agent-exec-proxy/internal/execrunner"
 	"github.com/linlay/agent-exec-proxy/internal/receipt"
+	"github.com/linlay/agent-exec-proxy/internal/remotebrowser"
+	"github.com/linlay/agent-exec-proxy/internal/remotecomputer"
+	"github.com/linlay/agent-exec-proxy/internal/remotessh"
+	"github.com/linlay/agent-exec-proxy/internal/telemetry"
+	"github.com/linlay/agent-exec-proxy/internal/transfer"
 )
 
 type staticTokens struct {
@@ -384,8 +397,8 @@ func TestExecProtocolWriteReceiptsAndConcurrentCancel(t *testing.T) {
 func TestRejectUntrustedRequestsAndReadDowngrade(t *testing.T) {
 	cfg := sampleConfig(t)
 	cfg.Workspace.Write.Enabled = true
-	// Session negotiated only workspace-read-v1 -> must reject file_write, bash, cancel, status!
-	s := newSession(cfg, "account-subject", "2b", "binding-1", ReadProtocol, nil, nil, nil, nil)
+	// Session negotiated only workspace-read-v1 -> must reject file_write, bash, cancel, status, and v2 remote ops!
+	s := newSession(cfg, "account-subject", "2b", "binding-1", ReadProtocol, nil, nil, nil, nil, nil)
 	base := invocation{RunID: "run-42", ToolCallID: "call-7", WorkspaceID: "demo", BindingID: "binding-1", Tool: "file_read", Arguments: json.RawMessage(`{"filePath":"hello.txt"}`)}
 
 	for _, tc := range []struct {
@@ -400,6 +413,8 @@ func TestRejectUntrustedRequestsAndReadDowngrade(t *testing.T) {
 		{func(f *frame, _ *invocation) { f.Type = "/api/query" }, "operation_forbidden"},
 		{func(f *frame, _ *invocation) { f.Type = opCancel }, "operation_forbidden"},
 		{func(f *frame, _ *invocation) { f.Type = opStatus }, "operation_forbidden"},
+		{func(f *frame, _ *invocation) { f.Type = opDeviceStatus }, "operation_forbidden"},
+		{func(f *frame, _ *invocation) { f.Type = opDesktopOpen }, "operation_forbidden"},
 		{func(_ *frame, c *invocation) { c.Tool = "bash" }, "tool_unsupported"},
 		{func(_ *frame, c *invocation) { c.Tool = "file_write" }, "tool_unsupported"},
 		{func(_ *frame, c *invocation) { c.WorkspaceID = "elsewhere" }, "binding_changed"},
@@ -453,4 +468,387 @@ func TestFetchDevices(t *testing.T) {
 	if err != nil || selfID != "2b" || len(rows) != 2 || rows[0].DeviceID != "1a" {
 		t.Fatalf("unexpected FetchDevices result: rows=%+v self=%q err=%v", rows, selfID, err)
 	}
+}
+
+type fakeLinkBrowserWorker struct {
+	png []byte
+}
+
+func (f *fakeLinkBrowserWorker) OpenSession(_ context.Context, req remotebrowser.OpenRequest) (remotebrowser.Connection, error) {
+	return remotebrowser.Connection{
+		Protocol:   remotebrowser.ProtocolVersion,
+		ResourceID: "res-" + req.Session.ID,
+		Generation: "gen-1",
+		Operations: []string{"open", "screenshot"},
+	}, nil
+}
+
+func (f *fakeLinkBrowserWorker) Execute(_ context.Context, req remotebrowser.Request) (remotebrowser.Result, error) {
+	return remotebrowser.Result{
+		RequestID:  req.ID,
+		LeaseID:    req.Lease.ID,
+		Generation: "gen-1",
+		Action:     remotebrowser.Action{Outcome: remotebrowser.OutcomeComplete},
+		RawPNG:     f.png,
+	}, nil
+}
+
+func (f *fakeLinkBrowserWorker) Cancel(_ context.Context, _ remotebrowser.CancelRequest) (bool, error) {
+	return true, nil
+}
+func (f *fakeLinkBrowserWorker) EndLease(_ context.Context, _ remotebrowser.EndLeaseRequest) (bool, error) {
+	return true, nil
+}
+func (f *fakeLinkBrowserWorker) CloseSession(_ context.Context, _ string) error { return nil }
+func (f *fakeLinkBrowserWorker) Close() error                                   { return nil }
+
+type fakeLinkComputerDriver struct{}
+
+func (fakeLinkComputerDriver) Probe() remotecomputer.DriverProbe {
+	return remotecomputer.DriverProbe{OS: runtime.GOOS, AccessibilityBackend: "test", CaptureBackend: "test", DriverAttached: true}
+}
+func (fakeLinkComputerDriver) ListApps(_ context.Context) ([]remotecomputer.AppInfo, error) {
+	return []remotecomputer.AppInfo{
+		{App: "Notes", Active: true},
+		{App: "1Password", Active: false},
+	}, nil
+}
+func (fakeLinkComputerDriver) GetAppState(_ context.Context, app string, _, _ bool, _ string) (remotecomputer.AppStateOutput, error) {
+	return remotecomputer.AppStateOutput{App: app, Tree: json.RawMessage(`{"root":true}`)}, nil
+}
+func (fakeLinkComputerDriver) Query(_ context.Context, _, _, _ string, _ bool, _ int) (json.RawMessage, error) {
+	return json.RawMessage(`[]`), nil
+}
+func (fakeLinkComputerDriver) ExecuteStep(_ context.Context, _ string, _ remotecomputer.StepCall) error {
+	return nil
+}
+
+func makeTestPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	img.Set(0, 0, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestRemoteV2ProtocolEndToEnd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	// Fake local loopback RFB server.
+	rfbLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rfbLn.Close()
+	go func() {
+		for {
+			c, err := rfbLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	var mu sync.Mutex
+	var downloadedBytes []byte
+	var uploadedShot []byte
+	connections := make(chan *websocket.Conn, 2)
+	desktopTickets := make(chan *websocket.Conn, 1)
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/link/v1":
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			connections <- conn
+		case "/tickets/upload-1":
+			_, _ = w.Write([]byte("dragged-in-payload"))
+		case "/tickets/download-1":
+			data, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			downloadedBytes = data
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case "/tickets/shot-1":
+			data, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			uploadedShot = data
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case "/tickets/desktop-1":
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			desktopTickets <- conn
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	cfg := sampleConfig(t)
+	cfg.GatewayURL = server.URL
+	cfg.Remote.Telemetry.Enabled = true
+	cfg.Remote.FileTransfer.UploadEnabled = true
+	cfg.Remote.FileTransfer.DownloadEnabled = true
+	cfg.Remote.FileTransfer.Scope = config.TransferScopeWorkspaceOnly
+	cfg.Remote.Desktop.ViewEnabled = true
+	cfg.Remote.Desktop.ControlEnabled = true
+	cfg.Remote.Desktop.RFBAddress = rfbLn.Addr().String()
+	cfg.Remote.Browser.Enabled = true
+	cfg.Remote.ComputerUse.Enabled = true
+
+	root, err := os.OpenRoot(cfg.Workspace.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	grants := consent.NewGrantStore(cfg.StateDir, nil)
+	audit := consent.NewAuditLogger(cfg.StateDir, nil)
+	ctrl := consent.NewController(grants, audit, consent.ControllerOptions{RequireExplicitGrant: true})
+	tel := telemetry.NewCollector(cfg.Workspace.ID, cfg.Workspace.Root)
+	xfer := transfer.NewManager(cfg.GatewayURL, cfg.Remote.FileTransfer, cfg.Workspace.Root, ctrl, server.Client())
+	computerHost := remotecomputer.NewHost(cfg.GatewayURL, cfg.Remote.ComputerUse, ctrl, server.Client(), fakeLinkComputerDriver{})
+	desk := desktop.NewManager(cfg.GatewayURL, cfg.Remote.Desktop, ctrl, server.Client(), func(reason string) {
+		computerHost.HumanInterrupt(reason)
+	})
+	sshMgr := remotessh.NewManager(cfg.GatewayURL, cfg.Remote.SSH, ctrl, server.Client())
+	pngData := makeTestPNG(t)
+	browserHost := remotebrowser.NewHost(cfg.GatewayURL, cfg.Remote.Browser, ctrl, server.Client(), &fakeLinkBrowserWorker{png: pngData})
+
+	remoteSvc := &RemoteServices{
+		Consent:   ctrl,
+		Telemetry: tel,
+		Transfer:  xfer,
+		Desktop:   desk,
+		SSH:       sshMgr,
+		Browser:   browserHost,
+		Computer:  computerHost,
+	}
+
+	tokens := &staticTokens{token: "tok", subject: "sub-1", ch: make(chan struct{})}
+	client := NewClient(cfg, root, tokens, nil, nil, ClientOptions{
+		HTTPClient: server.Client(),
+		Remote:     remoteSvc,
+	})
+
+	// Turn 1: Full workspace-remote-v2 negotiation.
+	done := make(chan error, 1)
+	go func() { done <- client.Connect(ctx) }()
+	conn := <-connections
+	defer conn.CloseNow()
+
+	var reg frame
+	if err := wsjson.Read(ctx, conn, &reg); err != nil {
+		t.Fatal(err)
+	}
+	if reg.Protocol != RemoteProtocol {
+		t.Fatalf("expected desired %s, got %s", RemoteProtocol, reg.Protocol)
+	}
+	if err := wsjson.Write(ctx, conn, reg.reply(map[string]string{
+		"deviceId": "2b", "subject": "sub-1", "toolProtocol": RemoteProtocol,
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	rpc := func(op string, payload any) frame {
+		t.Helper()
+		f := frame{Frame: "request", Type: op, ID: "id-" + op + "-" + time.Now().Format("150405.000000"), Actor: &actor{"sub-1", "1a"}}
+		if payload != nil {
+			f.Payload = encode(t, payload)
+		}
+		if err := wsjson.Write(ctx, conn, f); err != nil {
+			t.Fatal(err)
+		}
+		var resp frame
+		if err := wsjson.Read(ctx, conn, &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 1. Describe must expose v2 & remote summaries without leaking host paths.
+	desc := rpc(opDescribe, struct{}{})
+	if desc.Frame != "response" || bytes.Contains(desc.Data, []byte(cfg.Workspace.Root)) || bytes.Contains(desc.Data, []byte(cfg.StateDir)) {
+		t.Fatalf("unsafe describe: %s", desc.Data)
+	}
+	if !bytes.Contains(desc.Data, []byte(RemoteProtocol)) {
+		t.Fatalf("missing remote protocol in describe: %s", desc.Data)
+	}
+
+	// 2. Telemetry /api/device/status works.
+	statusResp := rpc(opDeviceStatus, struct{}{})
+	if statusResp.Frame != "response" || !bytes.Contains(statusResp.Data, []byte(`"workspaceId":"demo"`)) {
+		t.Fatalf("unexpected device status: %+v %s", statusResp, statusResp.Data)
+	}
+
+	// 3. Transfer upload fails before grant (403 consent_required), succeeds after grant.
+	upReq := transfer.UploadRequest{
+		TargetPath: "drop/hello.txt",
+		TicketURL:  server.URL + "/tickets/upload-1",
+		CreateParents: true,
+	}
+	deniedUp := rpc(opTransferUpload, upReq)
+	if deniedUp.Frame != "error" || deniedUp.Code != 403 || deniedUp.Type != "consent_required" {
+		t.Fatalf("expected 403 consent_required, got %+v", deniedUp)
+	}
+	if _, err := grants.Add(consent.Grant{Kind: consent.KindTransfer, DeviceID: "1a", Mode: "both"}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	okUp := rpc(opTransferUpload, upReq)
+	if okUp.Frame != "response" || !bytes.Contains(okUp.Data, []byte(`"bytesWritten":18`)) {
+		t.Fatalf("upload failed: %+v %s", okUp, okUp.Data)
+	}
+	listResp := rpc(opTransferList, transfer.ListRequest{Path: "drop"})
+	if listResp.Frame != "response" || !bytes.Contains(listResp.Data, []byte(`"hello.txt"`)) {
+		t.Fatalf("list failed: %+v %s", listResp, listResp.Data)
+	}
+	dlResp := rpc(opTransferDownload, transfer.DownloadRequest{Path: "drop/hello.txt", TicketURL: server.URL + "/tickets/download-1"})
+	if dlResp.Frame != "response" {
+		t.Fatalf("download failed: %+v", dlResp)
+	}
+	mu.Lock()
+	gotDL := string(downloadedBytes)
+	mu.Unlock()
+	if gotDL != "dragged-in-payload" {
+		t.Fatalf("unexpected downloaded payload: %q", gotDL)
+	}
+
+	// 4. Phase 3 Remote Browser: open -> execute with PNG screenshot upload -> end-lease -> close.
+	if _, err := grants.Add(consent.Grant{Kind: consent.KindBrowser, DeviceID: "1a", Mode: "headless"}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	bSess := remotebrowser.Session{ID: "bs-1", InstanceID: "inst-1", Subject: "sub-1", ChatID: "chat-1", Backend: remotebrowser.BackendHeadless}
+	openB := rpc(opBrowserOpen, remotebrowser.OpenRequest{Session: bSess, RunID: "run-1", LeaseID: "lease-1"})
+	if openB.Frame != "response" {
+		t.Fatalf("browser open failed: %+v", openB)
+	}
+	var openBRes remotebrowser.OpenResult
+	if err := json.Unmarshal(openB.Data, &openBRes); err != nil {
+		t.Fatal(err)
+	}
+	execB := rpc(opBrowserExecute, remotebrowser.Request{
+		ID:                  "breq-1",
+		Lease:               openBRes.Lease,
+		Command:             remotebrowser.Command{Operation: "screenshot"},
+		TimeoutMS:           5000,
+		ScreenshotTicketURL: server.URL + "/tickets/shot-1",
+	})
+	if execB.Frame != "response" || !bytes.Contains(execB.Data, []byte(`"width":4`)) {
+		t.Fatalf("browser execute failed: %+v %s", execB, execB.Data)
+	}
+	mu.Lock()
+	shotLen := len(uploadedShot)
+	mu.Unlock()
+	if shotLen != len(pngData) {
+		t.Fatalf("expected uploaded screenshot %d bytes, got %d", len(pngData), shotLen)
+	}
+	endB := rpc(opBrowserEndLease, remotebrowser.EndLeaseRequest{SessionID: "bs-1", ExpectedLeaseID: "lease-1"})
+	if endB.Frame != "response" || !bytes.Contains(endB.Data, []byte(`"drained":true`)) {
+		t.Fatalf("browser end-lease failed: %+v %s", endB, endB.Data)
+	}
+	closeB := rpc(opBrowserCloseSession, remotebrowser.CloseSessionRequest{SessionID: "bs-1"})
+	if closeB.Frame != "response" {
+		t.Fatalf("browser close failed: %+v", closeB)
+	}
+
+	// 5. Phase 4 Computer Use + Phase 2 Desktop Control Human-Wins preemption!
+	if _, err := grants.Add(consent.Grant{Kind: consent.KindComputer, DeviceID: "1a", Mode: "computer_use"}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grants.Add(consent.Grant{Kind: consent.KindDesktop, DeviceID: "1a", Mode: "control"}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	badAcq := rpc(opComputerAcquire, remotecomputer.AcquireRequest{RunID: "run-cu", ChatID: "chat-1", CallerKind: "automation"})
+	if badAcq.Frame != "error" || badAcq.Code != 403 || badAcq.Type != "main_run_only" {
+		t.Fatalf("expected 403 main_run_only, got %+v", badAcq)
+	}
+	acq := rpc(opComputerAcquire, remotecomputer.AcquireRequest{RunID: "run-cu", ChatID: "chat-1", CallerKind: remotecomputer.CallerKindUserMainRun})
+	if acq.Frame != "response" {
+		t.Fatalf("computer acquire failed: %+v", acq)
+	}
+	var acqRes remotecomputer.AcquireResult
+	if err := json.Unmarshal(acq.Data, &acqRes); err != nil {
+		t.Fatal(err)
+	}
+	listApps := rpc(opComputerCall, remotecomputer.CallRequest{
+		LeaseID: acqRes.LeaseID, RunID: "run-cu", CallerKind: remotecomputer.CallerKindUserMainRun, Tool: "list_apps",
+	})
+	if listApps.Frame != "response" || !bytes.Contains(listApps.Data, []byte(`"Notes"`)) || bytes.Contains(listApps.Data, []byte(`1Password`)) {
+		t.Fatalf("unexpected list_apps output: %s", listApps.Data)
+	}
+
+	// Opening remote human desktop control must immediately preempt the Computer Use lease!
+	deskTicketURL := "wss" + server.URL[len("https"):] + "/tickets/desktop-1"
+	openDesk := rpc(opDesktopOpen, desktop.OpenRequest{TicketURL: deskTicketURL, Mode: "control"})
+	if openDesk.Frame != "response" {
+		t.Fatalf("desktop open failed: %+v", openDesk)
+	}
+	deskWS := <-desktopTickets
+	defer deskWS.CloseNow()
+
+	// Next computer call fails because Human-Wins preempted the lease.
+	afterPreempt := rpc(opComputerCall, remotecomputer.CallRequest{
+		LeaseID: acqRes.LeaseID, RunID: "run-cu", CallerKind: remotecomputer.CallerKindUserMainRun, Tool: "list_apps",
+	})
+	if afterPreempt.Frame != "response" || !bytes.Contains(afterPreempt.Data, []byte(`"computer_lease_mismatch"`)) {
+		t.Fatalf("expected preempted computer call, got %+v %s", afterPreempt, afterPreempt.Data)
+	}
+
+	// Active sessions + kill-switch kick.
+	sessResp := rpc(opRemoteSessions, struct{}{})
+	if sessResp.Frame != "response" || !bytes.Contains(sessResp.Data, []byte(`"kind":"desktop"`)) {
+		t.Fatalf("expected active desktop session, got %s", sessResp.Data)
+	}
+	kickResp := rpc(opRemoteKick, kickPayload{All: true, Reason: "test_kill_switch"})
+	if kickResp.Frame != "response" || !bytes.Contains(kickResp.Data, []byte(`"kicked":1`)) {
+		t.Fatalf("expected kicked=1, got %+v %s", kickResp, kickResp.Data)
+	}
+
+	conn.CloseNow()
+	<-done
+
+	// Turn 2: Gateway downgrade to workspace-exec-v1 must forbid Phase 2-4 remote ops.
+	done2 := make(chan error, 1)
+	go func() { done2 <- client.Connect(ctx) }()
+	conn2 := <-connections
+	defer conn2.CloseNow()
+
+	var reg2 frame
+	if err := wsjson.Read(ctx, conn2, &reg2); err != nil {
+		t.Fatal(err)
+	}
+	if err := wsjson.Write(ctx, conn2, reg2.reply(map[string]string{
+		"deviceId": "2b", "subject": "sub-1", "toolProtocol": ExecProtocol,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if err := wsjson.Write(ctx, conn2, frame{
+		Frame: "request", Type: opDeviceStatus, ID: "down-1", Actor: &actor{"sub-1", "1a"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var downResp frame
+	if err := wsjson.Read(ctx, conn2, &downResp); err != nil {
+		t.Fatal(err)
+	}
+	if downResp.Frame != "error" || downResp.Code != 403 || downResp.Type != "operation_forbidden" {
+		t.Fatalf("expected 403 operation_forbidden on exec-v1 downgrade, got %+v", downResp)
+	}
+	conn2.CloseNow()
+	<-done2
 }

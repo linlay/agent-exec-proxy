@@ -6,16 +6,35 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/linlay/agent-exec-proxy/internal/capability"
 	"github.com/linlay/agent-exec-proxy/internal/config"
+	"github.com/linlay/agent-exec-proxy/internal/consent"
+	"github.com/linlay/agent-exec-proxy/internal/desktop"
 	"github.com/linlay/agent-exec-proxy/internal/execrunner"
 	"github.com/linlay/agent-exec-proxy/internal/jsonutil"
 	"github.com/linlay/agent-exec-proxy/internal/receipt"
+	"github.com/linlay/agent-exec-proxy/internal/remotebrowser"
+	"github.com/linlay/agent-exec-proxy/internal/remotecomputer"
+	"github.com/linlay/agent-exec-proxy/internal/remotessh"
+	"github.com/linlay/agent-exec-proxy/internal/telemetry"
+	"github.com/linlay/agent-exec-proxy/internal/transfer"
 	"github.com/linlay/agent-exec-proxy/internal/workspace"
 )
+
+// RemoteServices bundles optional Phase 2-4 remote subsystems wired into Link v2.
+type RemoteServices struct {
+	Consent   *consent.Controller
+	Telemetry *telemetry.Collector
+	Transfer  *transfer.Manager
+	Desktop   *desktop.Manager
+	SSH       *remotessh.Manager
+	Browser   *remotebrowser.Host
+	Computer  *remotecomputer.Host
+}
 
 // session holds the connection-scoped binding and shared execution subsystems.
 // Reconnecting allocates a new bindingId so stale controller selections fail with 409.
@@ -29,6 +48,7 @@ type session struct {
 	receipts     receipt.Store
 	runner       *execrunner.Runner
 	capabilities *capability.Registry
+	remote       *RemoteServices
 	execSem      chan struct{}
 
 	pathMuGuard sync.Mutex
@@ -38,7 +58,7 @@ type session struct {
 	activeCalls map[string]context.CancelFunc
 }
 
-func newSession(cfg config.Config, subject, device, binding, negotiated string, root *os.Root, receipts receipt.Store, runner *execrunner.Runner, caps *capability.Registry) *session {
+func newSession(cfg config.Config, subject, device, binding, negotiated string, root *os.Root, receipts receipt.Store, runner *execrunner.Runner, caps *capability.Registry, remote *RemoteServices) *session {
 	conc := cfg.Exec.MaxConcurrency
 	if conc <= 0 {
 		conc = config.DefaultExecConcurrency
@@ -53,9 +73,24 @@ func newSession(cfg config.Config, subject, device, binding, negotiated string, 
 		receipts:     receipts,
 		runner:       runner,
 		capabilities: caps,
+		remote:       remote,
 		execSem:      make(chan struct{}, conc),
 		pathLocks:    map[string]*sync.Mutex{},
 		activeCalls:  map[string]context.CancelFunc{},
+	}
+}
+
+func (s *session) allowsExec() bool {
+	return s.negotiated == ExecProtocol || s.negotiated == RemoteProtocol
+}
+
+func (s *session) allowsRemote() bool {
+	return s.negotiated == RemoteProtocol
+}
+
+func (s *session) recordActivity(name, status string, startedAt time.Time) {
+	if s.remote != nil && s.remote.Telemetry != nil {
+		s.remote.Telemetry.RecordActivity(name, status, startedAt, time.Since(startedAt))
 	}
 }
 
@@ -101,7 +136,7 @@ func (s *session) enabledTools() []string {
 	if s.cfg.ReadEnabled() {
 		tools = append(tools, "file_read")
 	}
-	if s.negotiated == ExecProtocol {
+	if s.allowsExec() {
 		if s.cfg.WriteEnabled() {
 			tools = append(tools, "file_write")
 		}
@@ -114,6 +149,20 @@ func (s *session) enabledTools() []string {
 	return tools
 }
 
+func isRemoteOp(op string) bool {
+	switch op {
+	case opDeviceStatus, opRemoteSessions, opRemoteKick,
+		opTransferDescribe, opTransferList, opTransferUpload, opTransferDownload,
+		opDesktopDescribe, opDesktopOpen, opDesktopClose,
+		opSSHDescribe, opSSHOpen, opSSHClose,
+		opBrowserDescribe, opBrowserOpen, opBrowserExecute, opBrowserCancel, opBrowserEndLease, opBrowserCloseSession,
+		opComputerDescribe, opComputerAcquire, opComputerCall, opComputerRelease, opComputerInterrupt:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *session) handle(execCtx context.Context, f frame) frame {
 	if f.Frame != "request" || !jsonutil.ValidText(f.ID, 128) {
 		return f.fail(400, "invalid_request")
@@ -122,15 +171,15 @@ func (s *session) handle(execCtx context.Context, f frame) frame {
 		return f.fail(403, "forbidden")
 	}
 
-	switch f.Type {
-	case opAgents, opChats:
+	switch {
+	case f.Type == opAgents || f.Type == opChats:
 		// Gateway pulls these two snapshots using the registered device as actor.
 		if f.Actor.Device != s.device {
 			return f.fail(403, "operation_forbidden")
 		}
 		return f.reply([]string{})
 
-	case opDescribe, opInvoke, opCancel, opStatus:
+	case f.Type == opDescribe || f.Type == opInvoke || f.Type == opCancel || f.Type == opStatus:
 		if f.Actor.Device == s.device {
 			return f.fail(403, "self_target_forbidden")
 		}
@@ -140,9 +189,24 @@ func (s *session) handle(execCtx context.Context, f frame) frame {
 		if s.binding == "" {
 			return f.fail(403, "device_tools_unavailable")
 		}
-		if (f.Type == opCancel || f.Type == opStatus) && s.negotiated != ExecProtocol {
+		if (f.Type == opCancel || f.Type == opStatus) && !s.allowsExec() {
 			return f.fail(403, "operation_forbidden")
 		}
+
+	case isRemoteOp(f.Type):
+		if f.Actor.Device == s.device {
+			return f.fail(403, "self_target_forbidden")
+		}
+		if !slices.Contains(s.cfg.AllowedDevices, f.Actor.Device) {
+			return f.fail(403, "forbidden")
+		}
+		if s.binding == "" {
+			return f.fail(403, "device_tools_unavailable")
+		}
+		if !s.allowsRemote() || s.remote == nil {
+			return f.fail(403, "operation_forbidden")
+		}
+		return s.handleRemote(execCtx, f)
 
 	default:
 		return f.fail(403, "operation_forbidden")
@@ -172,11 +236,33 @@ func (s *session) handleDescribe(f frame) frame {
 		"bindingId":    s.binding,
 		"tools":        s.enabledTools(),
 	}
-	if s.negotiated == ExecProtocol && s.runner != nil {
+	if s.allowsExec() && s.runner != nil {
 		resp["runtime"] = s.runner.Facts()
 	}
-	if s.negotiated == ExecProtocol && s.capabilities != nil {
+	if s.allowsExec() && s.capabilities != nil {
 		resp["capabilities"] = s.capabilities.Report()
+	}
+	if s.allowsRemote() && s.remote != nil {
+		remoteSummary := map[string]any{
+			"telemetryEnabled": s.cfg.Remote.Telemetry.Enabled,
+			"consentRequired":  s.cfg.ConsentRequired(),
+		}
+		if s.remote.Transfer != nil {
+			remoteSummary["transfer"] = s.remote.Transfer.Describe()
+		}
+		if s.remote.Desktop != nil {
+			remoteSummary["desktop"] = s.remote.Desktop.Describe()
+		}
+		if s.remote.SSH != nil {
+			remoteSummary["ssh"] = s.remote.SSH.Describe()
+		}
+		if s.remote.Browser != nil {
+			remoteSummary["browser"] = s.remote.Browser.Describe()
+		}
+		if s.remote.Computer != nil {
+			remoteSummary["computer"] = s.remote.Computer.Describe()
+		}
+		resp["remote"] = remoteSummary
 	}
 	return f.reply(resp)
 }
@@ -260,6 +346,7 @@ func (s *session) handleInvoke(execCtx context.Context, f frame) frame {
 		return f.fail(409, "binding_changed")
 	}
 
+	started := time.Now()
 	switch call.Tool {
 	case "file_read":
 		if !s.cfg.ReadEnabled() {
@@ -269,14 +356,20 @@ func (s *session) handleInvoke(execCtx context.Context, f frame) frame {
 		if jsonutil.StrictDecode(call.Arguments, &args) != nil || args.FilePath == "" {
 			return f.fail(400, "invalid_arguments")
 		}
+		res := workspace.ReadWithPolicy(s.root, args, s.cfg.Workspace.Read)
+		status := "ok"
+		if res.Result.ExitCode != 0 {
+			status = "error"
+		}
+		s.recordActivity("file_read", status, started)
 		return f.reply(struct {
 			ToolCallID string `json:"toolCallId"`
 			BindingID  string `json:"bindingId"`
 			workspace.ReadResult
-		}{call.ToolCallID, s.binding, workspace.ReadWithPolicy(s.root, args, s.cfg.Workspace.Read)})
+		}{call.ToolCallID, s.binding, res})
 
 	case "file_write":
-		if s.negotiated != ExecProtocol || !s.cfg.WriteEnabled() {
+		if !s.allowsExec() || !s.cfg.WriteEnabled() {
 			return f.fail(403, "tool_unsupported")
 		}
 		var args workspace.WriteArgs
@@ -295,13 +388,15 @@ func (s *session) handleInvoke(execCtx context.Context, f frame) frame {
 				workspace.WriteResult
 			}{call.ToolCallID, s.binding, res}
 			if res.Result.ExitCode == 0 {
+				s.recordActivity("file_write", "ok", started)
 				return receipt.StatusCompleted, payload, ""
 			}
+			s.recordActivity("file_write", "error", started)
 			return receipt.StatusFailed, payload, res.Result.Error
 		})
 
 	case "bash":
-		if s.negotiated != ExecProtocol || s.runner == nil {
+		if !s.allowsExec() || s.runner == nil {
 			return f.fail(403, "tool_unsupported")
 		}
 		if ok, _ := s.runner.Available(); !ok {
@@ -316,6 +411,7 @@ func (s *session) handleInvoke(execCtx context.Context, f frame) frame {
 			case s.execSem <- struct{}{}:
 				defer func() { <-s.execSem }()
 			case <-callCtx.Done():
+				s.recordActivity("bash", "cancelled", started)
 				res := execrunner.ExecResult{
 					Result:    workspace.Result{ExitCode: -1, Error: "exec_cancelled"},
 					Cancelled: true,
@@ -334,10 +430,13 @@ func (s *session) handleInvoke(execCtx context.Context, f frame) frame {
 			}{call.ToolCallID, s.binding, res}
 			switch {
 			case res.Cancelled:
+				s.recordActivity("bash", "cancelled", started)
 				return receipt.StatusCancelled, payload, res.Result.Error
 			case res.Result.ExitCode == 0:
+				s.recordActivity("bash", "ok", started)
 				return receipt.StatusCompleted, payload, ""
 			default:
+				s.recordActivity("bash", "error", started)
 				return receipt.StatusFailed, payload, res.Result.Error
 			}
 		})
@@ -345,6 +444,381 @@ func (s *session) handleInvoke(execCtx context.Context, f frame) frame {
 	default:
 		return f.fail(403, "tool_unsupported")
 	}
+}
+
+func (s *session) handleRemote(execCtx context.Context, f frame) frame {
+	if len(f.Payload) > maxRemotePayloadBytes {
+		return f.fail(413, "request_too_large")
+	}
+	started := time.Now()
+	finish := func(resp frame) frame {
+		status := "ok"
+		if resp.Frame == "error" {
+			status = resp.Type
+		}
+		s.recordActivity(f.Type, status, started)
+		return resp
+	}
+
+	requireEmpty := func() bool {
+		return len(f.Payload) == 0 || jsonutil.StrictDecode(f.Payload, &struct{}{}) == nil
+	}
+
+	switch f.Type {
+	case opDeviceStatus:
+		if !s.cfg.Remote.Telemetry.Enabled || s.remote.Telemetry == nil {
+			return finish(f.fail(403, "telemetry_disabled"))
+		}
+		if !requireEmpty() {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		return finish(f.reply(s.remote.Telemetry.Snapshot(s.binding, s.remote.Consent, s.capabilities)))
+
+	case opRemoteSessions:
+		if s.remote.Consent == nil {
+			return finish(f.fail(503, "consent_unavailable"))
+		}
+		if !requireEmpty() {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		return finish(f.reply(map[string]any{"sessions": s.remote.Consent.ActiveSessions()}))
+
+	case opRemoteKick:
+		if s.remote.Consent == nil {
+			return finish(f.fail(503, "consent_unavailable"))
+		}
+		var req kickPayload
+		if len(f.Payload) > 0 && jsonutil.StrictDecode(f.Payload, &req) != nil {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		reason := strings.TrimSpace(req.Reason)
+		if reason == "" {
+			reason = "remote_controller_kick"
+		}
+		var kicked int
+		if req.All || req.SessionID == "" {
+			kicked = s.remote.Consent.KickAll(reason)
+		} else if s.remote.Consent.Kick(req.SessionID, reason) {
+			kicked = 1
+		}
+		return finish(f.reply(map[string]any{"kicked": kicked}))
+
+	case opTransferDescribe:
+		if s.remote.Transfer == nil {
+			return finish(f.fail(403, "transfer_disabled"))
+		}
+		if !requireEmpty() {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		return finish(f.reply(s.remote.Transfer.Describe()))
+
+	case opTransferList:
+		if s.remote.Transfer == nil {
+			return finish(f.fail(403, "transfer_disabled"))
+		}
+		var req transfer.ListRequest
+		if len(f.Payload) > 0 && jsonutil.StrictDecode(f.Payload, &req) != nil {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res, err := s.remote.Transfer.List(execCtx, transfer.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		if err != nil {
+			return finish(remoteErrFrame(f, err))
+		}
+		return finish(f.reply(res))
+
+	case opTransferUpload:
+		if s.remote.Transfer == nil {
+			return finish(f.fail(403, "transfer_disabled"))
+		}
+		var req transfer.UploadRequest
+		if jsonutil.StrictDecode(f.Payload, &req) != nil || req.TargetPath == "" || req.TicketURL == "" {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res, err := s.remote.Transfer.Upload(execCtx, transfer.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		if err != nil {
+			return finish(remoteErrFrame(f, err))
+		}
+		return finish(f.reply(res))
+
+	case opTransferDownload:
+		if s.remote.Transfer == nil {
+			return finish(f.fail(403, "transfer_disabled"))
+		}
+		var req transfer.DownloadRequest
+		if jsonutil.StrictDecode(f.Payload, &req) != nil || req.Path == "" || req.TicketURL == "" {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res, err := s.remote.Transfer.Download(execCtx, transfer.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		if err != nil {
+			return finish(remoteErrFrame(f, err))
+		}
+		return finish(f.reply(res))
+
+	case opDesktopDescribe:
+		if s.remote.Desktop == nil {
+			return finish(f.fail(403, "desktop_disabled"))
+		}
+		if !requireEmpty() {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		return finish(f.reply(s.remote.Desktop.Describe()))
+
+	case opDesktopOpen:
+		if s.remote.Desktop == nil {
+			return finish(f.fail(403, "desktop_disabled"))
+		}
+		var req desktop.OpenRequest
+		if jsonutil.StrictDecode(f.Payload, &req) != nil || req.TicketURL == "" {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res, err := s.remote.Desktop.Open(execCtx, desktop.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		if err != nil {
+			return finish(remoteErrFrame(f, err))
+		}
+		return finish(f.reply(res))
+
+	case opDesktopClose:
+		if s.remote.Desktop == nil {
+			return finish(f.fail(403, "desktop_disabled"))
+		}
+		var req sessionIDPayload
+		if jsonutil.StrictDecode(f.Payload, &req) != nil || !jsonutil.ValidText(req.SessionID, 128) {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		return finish(f.reply(map[string]any{"closed": s.remote.Desktop.Close(req.SessionID)}))
+
+	case opSSHDescribe:
+		if s.remote.SSH == nil {
+			return finish(f.fail(403, "ssh_disabled"))
+		}
+		if !requireEmpty() {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		return finish(f.reply(s.remote.SSH.Describe()))
+
+	case opSSHOpen:
+		if s.remote.SSH == nil {
+			return finish(f.fail(403, "ssh_disabled"))
+		}
+		var req remotessh.OpenRequest
+		if jsonutil.StrictDecode(f.Payload, &req) != nil || req.TicketURL == "" || req.User == "" {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res, err := s.remote.SSH.Open(execCtx, remotessh.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		if err != nil {
+			return finish(remoteErrFrame(f, err))
+		}
+		return finish(f.reply(res))
+
+	case opSSHClose:
+		if s.remote.SSH == nil {
+			return finish(f.fail(403, "ssh_disabled"))
+		}
+		var req sessionIDPayload
+		if jsonutil.StrictDecode(f.Payload, &req) != nil || !jsonutil.ValidText(req.SessionID, 128) {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		return finish(f.reply(map[string]any{"closed": s.remote.SSH.Close(req.SessionID)}))
+
+	case opBrowserDescribe:
+		if s.remote.Browser == nil {
+			return finish(f.fail(403, "browser_disabled"))
+		}
+		if !requireEmpty() {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		return finish(f.reply(s.remote.Browser.Describe()))
+
+	case opBrowserOpen:
+		if s.remote.Browser == nil {
+			return finish(f.fail(403, "browser_disabled"))
+		}
+		var req remotebrowser.OpenRequest
+		if jsonutil.StrictDecode(f.Payload, &req) != nil {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res, err := s.remote.Browser.Open(execCtx, remotebrowser.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		if err != nil {
+			return finish(remoteErrFrame(f, err))
+		}
+		return finish(f.reply(res))
+
+	case opBrowserExecute:
+		if s.remote.Browser == nil {
+			return finish(f.fail(403, "browser_disabled"))
+		}
+		var req remotebrowser.Request
+		if jsonutil.StrictDecode(f.Payload, &req) != nil || req.ID == "" {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res, err := s.remote.Browser.Execute(execCtx, remotebrowser.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		if err != nil {
+			return finish(remoteErrFrame(f, err))
+		}
+		return finish(f.reply(res))
+
+	case opBrowserCancel:
+		if s.remote.Browser == nil {
+			return finish(f.fail(403, "browser_disabled"))
+		}
+		var req remotebrowser.CancelRequest
+		if jsonutil.StrictDecode(f.Payload, &req) != nil || req.SessionID == "" {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res, err := s.remote.Browser.Cancel(execCtx, remotebrowser.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		if err != nil {
+			return finish(remoteErrFrame(f, err))
+		}
+		return finish(f.reply(res))
+
+	case opBrowserEndLease:
+		if s.remote.Browser == nil {
+			return finish(f.fail(403, "browser_disabled"))
+		}
+		var req remotebrowser.EndLeaseRequest
+		if jsonutil.StrictDecode(f.Payload, &req) != nil || req.SessionID == "" || req.ExpectedLeaseID == "" {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res, err := s.remote.Browser.EndLease(execCtx, remotebrowser.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		if err != nil {
+			return finish(remoteErrFrame(f, err))
+		}
+		return finish(f.reply(res))
+
+	case opBrowserCloseSession:
+		if s.remote.Browser == nil {
+			return finish(f.fail(403, "browser_disabled"))
+		}
+		var req remotebrowser.CloseSessionRequest
+		if jsonutil.StrictDecode(f.Payload, &req) != nil || req.SessionID == "" {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res, err := s.remote.Browser.CloseSession(execCtx, remotebrowser.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		if err != nil {
+			return finish(remoteErrFrame(f, err))
+		}
+		return finish(f.reply(res))
+
+	case opComputerDescribe:
+		if s.remote.Computer == nil {
+			return finish(f.fail(403, "computer_use_disabled"))
+		}
+		if !requireEmpty() {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		return finish(f.reply(s.remote.Computer.Describe()))
+
+	case opComputerAcquire:
+		if s.remote.Computer == nil {
+			return finish(f.fail(403, "computer_use_disabled"))
+		}
+		var req remotecomputer.AcquireRequest
+		if jsonutil.StrictDecode(f.Payload, &req) != nil {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res, err := s.remote.Computer.Acquire(execCtx, remotecomputer.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		if err != nil {
+			return finish(remoteErrFrame(f, err))
+		}
+		return finish(f.reply(res))
+
+	case opComputerCall:
+		if s.remote.Computer == nil {
+			return finish(f.fail(403, "computer_use_disabled"))
+		}
+		var req remotecomputer.CallRequest
+		if jsonutil.StrictDecode(f.Payload, &req) != nil || req.Tool == "" {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res := s.remote.Computer.Call(execCtx, remotecomputer.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		return finish(f.reply(res))
+
+	case opComputerRelease:
+		if s.remote.Computer == nil {
+			return finish(f.fail(403, "computer_use_disabled"))
+		}
+		var req remotecomputer.ReleaseRequest
+		if jsonutil.StrictDecode(f.Payload, &req) != nil || req.LeaseID == "" {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		res, err := s.remote.Computer.Release(remotecomputer.Actor{Subject: f.Actor.Subject, DeviceID: f.Actor.Device}, req)
+		if err != nil {
+			return finish(remoteErrFrame(f, err))
+		}
+		return finish(f.reply(res))
+
+	case opComputerInterrupt:
+		if s.remote.Computer == nil {
+			return finish(f.fail(403, "computer_use_disabled"))
+		}
+		var req interruptPayload
+		if len(f.Payload) > 0 && jsonutil.StrictDecode(f.Payload, &req) != nil {
+			return finish(f.fail(400, "invalid_request"))
+		}
+		return finish(f.reply(map[string]any{"interrupted": s.remote.Computer.HumanInterrupt(req.Reason)}))
+
+	default:
+		return finish(f.fail(403, "operation_forbidden"))
+	}
+}
+
+func remoteErrFrame(f frame, err error) frame {
+	switch {
+	case errors.Is(err, consent.ErrConsentRequired):
+		return f.fail(403, "consent_required")
+	case errors.Is(err, consent.ErrUserRejected):
+		return f.fail(403, "user_rejected")
+	case errors.Is(err, consent.ErrConsentTimeout):
+		return f.fail(408, "consent_timeout")
+	}
+	codeStr := sanitizeErrorCode(err.Error())
+	switch {
+	case strings.HasSuffix(codeStr, "_disabled"),
+		strings.HasSuffix(codeStr, "_forbidden"),
+		strings.HasSuffix(codeStr, "_unsupported_platform"),
+		codeStr == "main_run_only",
+		codeStr == "desktop_rfb_must_be_loopback":
+		return f.fail(403, codeStr)
+	case strings.HasSuffix(codeStr, "_busy"),
+		strings.HasSuffix(codeStr, "_occupied"),
+		strings.HasSuffix(codeStr, "_mismatch"),
+		strings.HasSuffix(codeStr, "_limit"),
+		codeStr == "too_many_conflicts":
+		return f.fail(409, codeStr)
+	case codeStr == "file_not_found",
+		codeStr == "parent_not_found",
+		codeStr == "browser_session_not_found":
+		return f.fail(404, codeStr)
+	case strings.HasPrefix(codeStr, "invalid_"),
+		codeStr == "file_too_large",
+		codeStr == "size_mismatch",
+		codeStr == "sha256_mismatch",
+		codeStr == "offset_out_of_range",
+		strings.HasPrefix(codeStr, "ticket_"):
+		return f.fail(400, codeStr)
+	case strings.HasSuffix(codeStr, "_unavailable"),
+		strings.HasSuffix(codeStr, "_unconfigured"),
+		strings.HasSuffix(codeStr, "_not_attached"),
+		strings.HasSuffix(codeStr, "_interrupted"):
+		return f.fail(503, codeStr)
+	default:
+		return f.fail(500, codeStr)
+	}
+}
+
+func sanitizeErrorCode(raw string) string {
+	if len(raw) == 0 || len(raw) > 64 {
+		return "remote_operation_failed"
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '_' && c != '-' {
+			return "remote_operation_failed"
+		}
+	}
+	return raw
 }
 
 func (s *session) invokeWithReceipt(execCtx context.Context, f frame, call invocation, run func(context.Context) (receipt.Status, any, string)) frame {

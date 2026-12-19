@@ -35,6 +35,7 @@ type ClientOptions struct {
 	HTTPClient   *http.Client
 	Logger       *slog.Logger
 	Capabilities *capability.Registry
+	Remote       *RemoteServices
 }
 
 type Client struct {
@@ -45,6 +46,7 @@ type Client struct {
 	receipts      receipt.Store
 	runner        *execrunner.Runner
 	capabilities  *capability.Registry
+	remote        *RemoteServices
 	httpClient    *http.Client
 	logger        *slog.Logger
 
@@ -78,6 +80,7 @@ func NewClient(cfg config.Config, root *os.Root, tokens TokenProvider, receipts 
 		receipts:      receipts,
 		runner:        runner,
 		capabilities:  opts.Capabilities,
+		remote:        opts.Remote,
 		httpClient:    httpClient,
 		logger:        logger,
 	}
@@ -96,6 +99,9 @@ func (c *Client) setStatus(st ConnectionStatus) {
 }
 
 func (c *Client) desiredProtocol() string {
+	if c.cfg.WantsRemoteProtocol() {
+		return RemoteProtocol
+	}
 	if c.cfg.WantsExecProtocol() {
 		return ExecProtocol
 	}
@@ -163,8 +169,13 @@ func (c *Client) register(ctx context.Context, conn *websocket.Conn, subject str
 	}
 	var negotiated, binding string
 	switch data.Protocol {
+	case RemoteProtocol:
+		if desired == RemoteProtocol {
+			negotiated = RemoteProtocol
+			binding = rand.Text()
+		}
 	case ExecProtocol:
-		if desired == ExecProtocol {
+		if desired == RemoteProtocol || desired == ExecProtocol {
 			negotiated = ExecProtocol
 			binding = rand.Text()
 		}
@@ -172,7 +183,7 @@ func (c *Client) register(ctx context.Context, conn *websocket.Conn, subject str
 		negotiated = ReadProtocol
 		binding = rand.Text()
 	}
-	return newSession(c.cfg, subject, reg.DeviceID, binding, negotiated, c.root, c.receipts, c.runner, c.capabilities), nil
+	return newSession(c.cfg, subject, reg.DeviceID, binding, negotiated, c.root, c.receipts, c.runner, c.capabilities, c.remote), nil
 }
 
 // Connect maintains one authenticated Link session until disconnected, token changes, or ctx cancels.

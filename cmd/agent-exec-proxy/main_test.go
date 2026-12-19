@@ -3,6 +3,9 @@ package main
 import (
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/linlay/agent-exec-proxy/internal/consent"
 )
 
 func TestCLIInitDevicesAndCheckFlow(t *testing.T) {
@@ -39,6 +42,55 @@ func TestCLIInitDevicesAndCheckFlow(t *testing.T) {
 	}
 	if code := run([]string{"version", "-json"}); code != 0 {
 		t.Fatalf("version failed with code %d", code)
+	}
+
+	// Phase 2-4 CLI commands: grant add / list / revoke + audit + IPC sessions / kick.
+	if code := run([]string{
+		"grant", "add",
+		"-config", cfgPath,
+		"-kind", "desktop",
+		"-device", "1a",
+		"-mode", "control",
+		"-ttl", "2h",
+		"-note", "pairing",
+	}); code != 0 {
+		t.Fatalf("grant add failed with code %d", code)
+	}
+	if code := run([]string{"grant", "list", "-config", cfgPath, "-json"}); code != 0 {
+		t.Fatalf("grant list failed with code %d", code)
+	}
+	grants, err := consent.NewGrantStore(stateDir, nil).List(false)
+	if err != nil || len(grants) != 1 {
+		t.Fatalf("expected 1 persisted grant, got %+v err=%v", grants, err)
+	}
+	if code := run([]string{"grant", "revoke", "-config", cfgPath, grants[0].ID}); code != 0 {
+		t.Fatalf("grant revoke failed with code %d", code)
+	}
+	if code := run([]string{"audit", "-config", cfgPath, "-json"}); code != 0 {
+		t.Fatalf("audit failed with code %d", code)
+	}
+
+	// Start local control IPC and exercise `sessions` and `kick`.
+	ctrl := consent.NewController(consent.NewGrantStore(stateDir, nil), consent.NewAuditLogger(stateDir, nil), consent.ControllerOptions{RequireExplicitGrant: false})
+	stopIPC, err := consent.StartControlServer(t.Context(), stateDir, ctrl)
+	if err != nil {
+		t.Fatalf("StartControlServer failed: %v", err)
+	}
+	defer stopIPC()
+
+	_, _, finish := ctrl.StartSession(t.Context(), consent.AuthRequest{
+		Kind: consent.KindDesktop, Subject: "sub-1", DeviceID: "1a", Mode: "control", Duration: time.Minute,
+	}, "policy", nil)
+	defer finish("done")
+
+	if code := run([]string{"sessions", "-config", cfgPath, "-json"}); code != 0 {
+		t.Fatalf("sessions failed with code %d", code)
+	}
+	if code := run([]string{"kick", "-config", cfgPath, "-all", "-reason", "test_cli_kick"}); code != 0 {
+		t.Fatalf("kick failed with code %d", code)
+	}
+	if len(ctrl.ActiveSessions()) != 0 {
+		t.Fatalf("expected 0 active sessions after kick, got %d", len(ctrl.ActiveSessions()))
 	}
 
 	// Revoking the only controller causes check to fail again.

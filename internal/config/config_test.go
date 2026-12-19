@@ -52,11 +52,15 @@ func TestLoadDefaultsAndStrictValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected load error: %v", err)
 	}
-	if !loaded.ReadEnabled() || loaded.WriteEnabled() || loaded.ExecEnabled() {
-		t.Fatalf("unexpected default permissions: read=%t write=%t exec=%t", loaded.ReadEnabled(), loaded.WriteEnabled(), loaded.ExecEnabled())
+	if !loaded.ReadEnabled() || loaded.WriteEnabled() || loaded.ExecEnabled() || loaded.WantsRemoteProtocol() {
+		t.Fatalf("unexpected default permissions: read=%t write=%t exec=%t remote=%t",
+			loaded.ReadEnabled(), loaded.WriteEnabled(), loaded.ExecEnabled(), loaded.WantsRemoteProtocol())
 	}
 	if loaded.Exec.Sandbox.Policy != SandboxPolicyRequired || loaded.Receipts.TTLHours != DefaultReceiptTTLHours || loaded.Auth.Scope != DefaultScope {
 		t.Fatalf("unexpected defaults: %+v", loaded)
+	}
+	if !loaded.ConsentRequired() || loaded.Remote.FileTransfer.Scope != TransferScopeWorkspaceOnly {
+		t.Fatalf("unexpected remote defaults: %+v", loaded.Remote)
 	}
 
 	// Reject legacy tokenFile field explicitly.
@@ -85,6 +89,21 @@ func TestLoadDefaultsAndStrictValidation(t *testing.T) {
 		t.Fatalf("expected management load to accept empty allowedDevices: %v", err)
 	}
 
+	// Valid Phase 2-4 remote configuration passes strict validation.
+	transferBox := t.TempDir()
+	headlessDir := t.TempDir()
+	full := base
+	full.Remote.Telemetry.Enabled = true
+	full.Remote.Desktop = DesktopConfig{ViewEnabled: true, ControlEnabled: true, RFBAddress: "127.0.0.1:5900", MaxSessionMinutes: 20}
+	full.Remote.FileTransfer = FileTransferConfig{UploadEnabled: true, DownloadEnabled: true, Scope: TransferScopeTransferBox, TransferBoxDir: transferBox}
+	full.Remote.SSH = SSHConfig{Enabled: true, Mode: SSHModeBoth, SSHDAddress: "127.0.0.1:2222", AllowedUsers: []string{"dev"}, MaxSessionMinutes: 30}
+	full.Remote.Browser = BrowserConfig{Enabled: true, HeadlessDir: headlessDir}
+	full.Remote.ComputerUse = ComputerUseConfig{Enabled: true, AllowedApps: []string{"Visual Studio Code"}}
+	writeJSON(t, cfgPath, full)
+	if got, err := Load(cfgPath); err != nil || !got.WantsRemoteProtocol() {
+		t.Fatalf("expected valid Phase 2-4 remote config, got err=%v", err)
+	}
+
 	// Invalid variations.
 	badCases := []func(*Config){
 		func(c *Config) { c.GatewayURL = "http://gateway.example.com" },
@@ -105,11 +124,15 @@ func TestLoadDefaultsAndStrictValidation(t *testing.T) {
 		func(c *Config) { c.StateDir = filepath.Dir(cfgPath) },
 		func(c *Config) { c.Exec.MaxTimeoutSeconds = 121 },
 		func(c *Config) { c.Exec.Sandbox.Policy = "invalid" },
-		func(c *Config) { c.Remote.Desktop.ControlEnabled = true },
-		func(c *Config) { c.Remote.FileTransfer.UploadEnabled = true },
-		func(c *Config) { c.Remote.SSH.Enabled = true },
+		// Remote Phase 2-4 invalid policies:
+		func(c *Config) { c.Remote.Desktop.RFBAddress = "10.0.0.5:5900" },
+		func(c *Config) { c.Remote.FileTransfer.UploadEnabled = true; c.Remote.FileTransfer.Scope = TransferScopeTransferBox },
+		func(c *Config) { c.Remote.FileTransfer.TransferBoxDir = c.StateDir },
+		func(c *Config) { c.Remote.SSH.Enabled = true; c.Remote.SSH.AllowedUsers = nil },
+		func(c *Config) { c.Remote.SSH.Enabled = true; c.Remote.SSH.AllowedUsers = []string{"root"} },
+		func(c *Config) { c.Remote.SSH.AllowRoot = true },
+		func(c *Config) { c.Remote.SSH.SSHDAddress = "192.168.1.10:22" },
 		func(c *Config) { c.Remote.Browser.Enabled = true },
-		func(c *Config) { c.Remote.ComputerUse.Enabled = true },
 	}
 	for i, mutate := range badCases {
 		cfg := base

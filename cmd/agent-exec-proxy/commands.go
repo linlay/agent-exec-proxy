@@ -19,13 +19,20 @@ import (
 	"github.com/linlay/agent-exec-proxy/internal/buildinfo"
 	"github.com/linlay/agent-exec-proxy/internal/capability"
 	"github.com/linlay/agent-exec-proxy/internal/config"
+	"github.com/linlay/agent-exec-proxy/internal/consent"
+	"github.com/linlay/agent-exec-proxy/internal/desktop"
 	"github.com/linlay/agent-exec-proxy/internal/execrunner"
 	"github.com/linlay/agent-exec-proxy/internal/identity"
 	"github.com/linlay/agent-exec-proxy/internal/jsonutil"
 	"github.com/linlay/agent-exec-proxy/internal/link"
 	"github.com/linlay/agent-exec-proxy/internal/receipt"
+	"github.com/linlay/agent-exec-proxy/internal/remotebrowser"
+	"github.com/linlay/agent-exec-proxy/internal/remotecomputer"
+	"github.com/linlay/agent-exec-proxy/internal/remotessh"
 	"github.com/linlay/agent-exec-proxy/internal/service"
 	"github.com/linlay/agent-exec-proxy/internal/state"
+	"github.com/linlay/agent-exec-proxy/internal/telemetry"
+	"github.com/linlay/agent-exec-proxy/internal/transfer"
 )
 
 func resolveConfigPath(explicit string, systemScope bool) (string, error) {
@@ -500,7 +507,9 @@ func cmdCheck(args []string) int {
 	}
 	_ = root.Close()
 	mode := "read-only"
-	if cfg.WantsExecProtocol() {
+	if cfg.WantsRemoteProtocol() {
+		mode = "remote-v2-enabled"
+	} else if cfg.WantsExecProtocol() {
 		mode = "exec-enabled"
 	}
 	fmt.Printf("configuration OK (workspace %s, %s, offline)\n", cfg.Workspace.ID, mode)
@@ -540,17 +549,28 @@ func cmdDoctor(args []string) int {
 	}
 
 	runner := execrunner.New(cfg.Exec, cfg.Workspace.Root, cfg.StateDir, cfgPath)
-	caps := buildCapabilities(cfg, runner)
+	remoteSvc := buildRemoteServices(cfg)
+	caps := buildCapabilities(cfg, runner, remoteSvc)
 	mgr := identity.NewManager(cfg.Auth, identity.NewCredentialStore(cfg.StateDir), identity.ManagerOptions{
 		ExpectedSubject: cfg.ExpectedSubject,
 	})
 	_ = mgr.Restore(context.Background())
+	activeGrants, _ := remoteSvc.Consent.Grants().List(false)
 
 	report["configValid"] = true
 	report["allowedDevicesCount"] = len(cfg.AllowedDevices)
+	report["activeGrantsCount"] = len(activeGrants)
 	report["identity"] = mgr.Snapshot()
 	report["runtime"] = runner.Facts()
 	report["capabilities"] = caps.Report()
+	report["telemetry"] = remoteSvc.Telemetry.Snapshot("", remoteSvc.Consent, caps)
+	report["remote"] = map[string]any{
+		"desktop":  remoteSvc.Desktop.Describe(),
+		"transfer": remoteSvc.Transfer.Describe(),
+		"ssh":      remoteSvc.SSH.Describe(),
+		"browser":  remoteSvc.Browser.Describe(),
+		"computer": remoteSvc.Computer.Describe(),
+	}
 
 	if *asJSON {
 		return writeJSONStdout(report)
@@ -559,9 +579,12 @@ func cmdDoctor(args []string) int {
 	facts := runner.Facts()
 	fmt.Printf("Config:   OK (%s)\n", cfgPath)
 	fmt.Printf("Identity: %s (subject=%s)\n", snap.Status, snap.Subject)
-	fmt.Printf("Devices:  %d authorized controllers\n", len(cfg.AllowedDevices))
+	fmt.Printf("Devices:  %d authorized controllers, %d active remote grants\n", len(cfg.AllowedDevices), len(activeGrants))
 	fmt.Printf("Shell:    %s (available=%t)\n", facts.Shell.Dialect, facts.Shell.Available)
 	fmt.Printf("Sandbox:  %s (policy=%s, available=%t, enforced=%t)\n", facts.Sandbox.Backend, facts.Sandbox.Policy, facts.Sandbox.Available, facts.Sandbox.Enforced)
+	fmt.Printf("Remote:   telemetry=%t desktop=%t transfer=%t ssh=%t browser=%t computer=%t\n",
+		cfg.Remote.Telemetry.Enabled, cfg.DesktopEnabled(), cfg.TransferEnabled(),
+		cfg.Remote.SSH.Enabled, cfg.Remote.Browser.Enabled, cfg.Remote.ComputerUse.Enabled)
 	fmt.Printf("Service:  %s (installed=%t, running=%t, %s)\n", svcInfo.Backend, svcInfo.Installed, svcInfo.Running, svcInfo.Detail)
 	return 0
 }
@@ -731,17 +754,25 @@ func cmdServe(args []string) int {
 			return err
 		}
 		runner := execrunner.New(cfg.Exec, cfg.Workspace.Root, cfg.StateDir, cfgPath)
-		caps := buildCapabilities(cfg, runner)
+		remoteSvc := buildRemoteServices(cfg)
+		if stopIPC, ipcErr := consent.StartControlServer(ctx, cfg.StateDir, remoteSvc.Consent); ipcErr != nil {
+			logger.Warn("local control IPC unavailable", "error", ipcErr.Error())
+		} else {
+			defer stopIPC()
+		}
+		caps := buildCapabilities(cfg, runner, remoteSvc)
 
 		client := link.NewClient(cfg, root, authMgr, rcpts, runner, link.ClientOptions{
 			Logger:       logger,
 			Capabilities: caps,
+			Remote:       remoteSvc,
 		})
 		logger.Info("agent-exec-proxy starting",
 			"version", buildinfo.Version,
 			"workspaceId", cfg.Workspace.ID,
 			"writeEnabled", cfg.WriteEnabled(),
 			"execEnabled", cfg.ExecEnabled(),
+			"remoteEnabled", cfg.WantsRemoteProtocol(),
 		)
 		client.Run(ctx)
 		return nil
@@ -765,7 +796,37 @@ func cmdServe(args []string) int {
 	return 0
 }
 
-func buildCapabilities(cfg config.Config, runner *execrunner.Runner) *capability.Registry {
+func buildRemoteServices(cfg config.Config) *link.RemoteServices {
+	grants := consent.NewGrantStore(cfg.StateDir, nil)
+	audit := consent.NewAuditLogger(cfg.StateDir, nil)
+	timeoutSecs := cfg.Remote.Consent.TimeoutSeconds
+	if timeoutSecs <= 0 {
+		timeoutSecs = config.DefaultConsentTimeoutSecs
+	}
+	ctrl := consent.NewController(grants, audit, consent.ControllerOptions{
+		RequireExplicitGrant: cfg.ConsentRequired(),
+		PromptTimeout:        time.Duration(timeoutSecs) * time.Second,
+	})
+	tel := telemetry.NewCollector(cfg.Workspace.ID, cfg.Workspace.Root)
+	xfer := transfer.NewManager(cfg.GatewayURL, cfg.Remote.FileTransfer, cfg.Workspace.Root, ctrl, nil)
+	comp := remotecomputer.NewHost(cfg.GatewayURL, cfg.Remote.ComputerUse, ctrl, nil, nil)
+	desk := desktop.NewManager(cfg.GatewayURL, cfg.Remote.Desktop, ctrl, nil, func(reason string) {
+		comp.HumanInterrupt(reason)
+	})
+	sshMgr := remotessh.NewManager(cfg.GatewayURL, cfg.Remote.SSH, ctrl, nil)
+	br := remotebrowser.NewHost(cfg.GatewayURL, cfg.Remote.Browser, ctrl, nil, nil)
+	return &link.RemoteServices{
+		Consent:   ctrl,
+		Telemetry: tel,
+		Transfer:  xfer,
+		Desktop:   desk,
+		SSH:       sshMgr,
+		Browser:   br,
+		Computer:  comp,
+	}
+}
+
+func buildCapabilities(cfg config.Config, runner *execrunner.Runner, remote *link.RemoteServices) *capability.Registry {
 	reg := capability.NewRegistry()
 	reg.Register(capability.NewStaticProvider(capability.Health{
 		Name:      "workspace.read",
@@ -787,12 +848,342 @@ func buildCapabilities(cfg config.Config, runner *execrunner.Runner) *capability
 		Available: execOK,
 		Detail:    execReason,
 	}))
-	// Phase 2-4 capability slots reserved in registry (all disabled in Phase 1).
-	reg.Register(capability.NewStaticProvider(capability.Health{Name: "remote.telemetry", Phase: 2, Enabled: false, Available: false, Detail: "planned for Phase 2"}))
-	reg.Register(capability.NewStaticProvider(capability.Health{Name: "remote.desktop", Phase: 2, Enabled: false, Available: false, Detail: "planned for Phase 2"}))
-	reg.Register(capability.NewStaticProvider(capability.Health{Name: "remote.fileTransfer", Phase: 2, Enabled: false, Available: false, Detail: "planned for Phase 2"}))
-	reg.Register(capability.NewStaticProvider(capability.Health{Name: "remote.ssh", Phase: 2, Enabled: false, Available: false, Detail: "planned for Phase 2 (Linux)"}))
-	reg.Register(capability.NewStaticProvider(capability.Health{Name: "remote.browser", Phase: 3, Enabled: false, Available: false, Detail: "planned for Phase 3"}))
-	reg.Register(capability.NewStaticProvider(capability.Health{Name: "remote.computerUse", Phase: 4, Enabled: false, Available: false, Detail: "planned for Phase 4"}))
+
+	// Phase 2: Telemetry, Desktop, File Transfer, Linux SSH.
+	reg.Register(capability.NewStaticProvider(capability.Health{
+		Name:      "remote.telemetry",
+		Phase:     2,
+		Enabled:   cfg.Remote.Telemetry.Enabled,
+		Available: cfg.Remote.Telemetry.Enabled,
+	}))
+
+	deskAvail := false
+	deskDetail := "disabled"
+	if remote != nil && remote.Desktop != nil {
+		d := remote.Desktop.Describe()
+		if cfg.DesktopEnabled() {
+			deskAvail = d.Platform.RFBReachable
+			if deskAvail {
+				deskDetail = "rfb-loopback ready (" + d.Platform.DisplaySession + ")"
+			} else if d.Platform.PermissionHint != "" {
+				deskDetail = d.Platform.PermissionHint
+			} else {
+				deskDetail = "rfbAddress unreachable or unconfigured"
+			}
+		}
+	}
+	reg.Register(capability.NewStaticProvider(capability.Health{
+		Name:      "remote.desktop",
+		Phase:     2,
+		Enabled:   cfg.DesktopEnabled(),
+		Available: deskAvail,
+		Detail:    deskDetail,
+	}))
+
+	xferDetail := "disabled"
+	if cfg.TransferEnabled() {
+		xferDetail = "scope=" + cfg.Remote.FileTransfer.Scope
+	}
+	reg.Register(capability.NewStaticProvider(capability.Health{
+		Name:      "remote.fileTransfer",
+		Phase:     2,
+		Enabled:   cfg.TransferEnabled(),
+		Available: cfg.TransferEnabled(),
+		Detail:    xferDetail,
+	}))
+
+	sshAvail := false
+	sshDetail := "disabled"
+	if remote != nil && remote.SSH != nil {
+		s := remote.SSH.Describe()
+		if !s.Supported {
+			sshDetail = "supported on Linux only (current OS: " + s.OS + ")"
+		} else if cfg.Remote.SSH.Enabled {
+			sshAvail = cfg.Remote.SSH.Mode == config.SSHModePTY || s.SSHDReachable
+			if sshAvail {
+				sshDetail = "mode=" + cfg.Remote.SSH.Mode
+			} else {
+				sshDetail = "loopback sshd unreachable"
+			}
+		}
+	}
+	reg.Register(capability.NewStaticProvider(capability.Health{
+		Name:      "remote.ssh",
+		Phase:     2,
+		Enabled:   cfg.Remote.SSH.Enabled,
+		Available: sshAvail,
+		Detail:    sshDetail,
+	}))
+
+	// Phase 3: Remote Browser Use.
+	brAvail := false
+	brDetail := "disabled"
+	if remote != nil && remote.Browser != nil && cfg.Remote.Browser.Enabled {
+		b := remote.Browser.Describe()
+		brAvail = b.HeadlessReady || b.ChromeReady
+		if brAvail {
+			brDetail = "protocol=1 ready"
+		} else if b.HeadlessDetail != "" {
+			brDetail = b.HeadlessDetail
+		} else {
+			brDetail = "no headless bundle or chrome bridge configured"
+		}
+	}
+	reg.Register(capability.NewStaticProvider(capability.Health{
+		Name:      "remote.browser",
+		Phase:     3,
+		Enabled:   cfg.Remote.Browser.Enabled,
+		Available: brAvail,
+		Detail:    brDetail,
+	}))
+
+	// Phase 4: Remote Computer Use.
+	compAvail := false
+	compDetail := "disabled"
+	if remote != nil && remote.Computer != nil && cfg.Remote.ComputerUse.Enabled {
+		c := remote.Computer.Describe()
+		compAvail = c.Driver.DriverAttached
+		compDetail = c.Driver.Detail
+	}
+	reg.Register(capability.NewStaticProvider(capability.Health{
+		Name:      "remote.computerUse",
+		Phase:     4,
+		Enabled:   cfg.Remote.ComputerUse.Enabled,
+		Available: compAvail,
+		Detail:    compDetail,
+	}))
 	return reg
+}
+
+func cmdGrant(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: agent-exec-proxy grant <list|add|revoke> [flags]")
+		return 2
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("grant "+sub, flag.ContinueOnError)
+	cfgFlag := fs.String("config", "", "config file path")
+	systemScope := fs.Bool("system", false, "use system-wide config path")
+	asJSON := fs.Bool("json", false, "output JSON")
+	includeExpired := fs.Bool("all", false, "include expired grants (list only)")
+	kindFlag := fs.String("kind", "", "grant kind: desktop | transfer | ssh | browser | computer")
+	deviceFlag := fs.String("device", "", "authorized controller device ID")
+	modeFlag := fs.String("mode", "", "optional mode scope (e.g. view_only, control, both, upload, download, sshd, pty, headless)")
+	userFlag := fs.String("user", "", "required OS username for ssh grants")
+	appFlag := fs.String("app", "", "optional app scope for computer grants")
+	ttlFlag := fs.Duration("ttl", 4*time.Hour, "grant lifetime (e.g. 30m, 4h, 24h; max 168h)")
+	noteFlag := fs.String("note", "", "optional operator note")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	cfgPath, err := resolveConfigPath(*cfgFlag, *systemScope)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve config path: %v\n", err)
+		return 1
+	}
+	cfg, err := config.LoadForManagement(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		return 1
+	}
+	store := consent.NewGrantStore(cfg.StateDir, nil)
+	audit := consent.NewAuditLogger(cfg.StateDir, nil)
+
+	switch sub {
+	case "list":
+		grants, err := store.List(*includeExpired)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "list grants: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return writeJSONStdout(grants)
+		}
+		if len(grants) == 0 {
+			fmt.Println("No remote grants found.")
+			return 0
+		}
+		for _, g := range grants {
+			fmt.Printf("%s  kind=%-8s device=%-8s mode=%-10s user=%-10s expires=%s\n",
+				g.ID, g.Kind, g.DeviceID, g.Mode, g.User, time.Unix(g.ExpiresAtUnix, 0).Format(time.RFC3339))
+		}
+		return 0
+
+	case "add":
+		k := consent.Kind(strings.TrimSpace(*kindFlag))
+		if !consent.ValidKind(k) || !jsonutil.ValidDeviceID(*deviceFlag) {
+			fmt.Fprintln(os.Stderr, "grant add requires valid -kind (desktop|transfer|ssh|browser|computer) and -device <deviceId>")
+			return 2
+		}
+		if k == consent.KindSSH && strings.TrimSpace(*userFlag) == "" {
+			fmt.Fprintln(os.Stderr, "ssh grant requires -user <non-root-username>")
+			return 2
+		}
+		added, err := store.Add(consent.Grant{
+			Kind:     k,
+			DeviceID: *deviceFlag,
+			Mode:     strings.TrimSpace(*modeFlag),
+			User:     strings.TrimSpace(*userFlag),
+			App:      strings.TrimSpace(*appFlag),
+			Note:     strings.TrimSpace(*noteFlag),
+		}, *ttlFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "add grant: %v\n", err)
+			return 1
+		}
+		audit.Record(consent.AuditEntry{
+			Event: "grant_add", Kind: added.Kind, GrantID: added.ID,
+			DeviceID: added.DeviceID, Mode: added.Mode, Target: added.User, Outcome: "added",
+		})
+		if *asJSON {
+			return writeJSONStdout(added)
+		}
+		fmt.Printf("Granted %s (%s for device %s, expires %s)\n",
+			added.ID, added.Kind, added.DeviceID, time.Unix(added.ExpiresAtUnix, 0).Format(time.RFC3339))
+		return 0
+
+	case "revoke":
+		if fs.NArg() != 1 {
+			fmt.Fprintln(os.Stderr, "usage: agent-exec-proxy grant revoke [-config ...] <grantId>")
+			return 2
+		}
+		id := fs.Arg(0)
+		removed, err := store.Revoke(id)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "revoke grant: %v\n", err)
+			return 1
+		}
+		if !removed {
+			fmt.Fprintf(os.Stderr, "grant %q not found\n", id)
+			return 1
+		}
+		audit.Record(consent.AuditEntry{Event: "grant_revoke", GrantID: id, Outcome: "revoked"})
+		fmt.Printf("Revoked grant %s\n", id)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown grant subcommand %q\n", sub)
+		return 2
+	}
+}
+
+func cmdSessions(args []string) int {
+	fs := flag.NewFlagSet("sessions", flag.ContinueOnError)
+	cfgFlag := fs.String("config", "", "config file path")
+	systemScope := fs.Bool("system", false, "use system-wide config path")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfgPath, err := resolveConfigPath(*cfgFlag, *systemScope)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve config path: %v\n", err)
+		return 1
+	}
+	cfg, err := config.LoadForManagement(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		return 1
+	}
+	resp, err := consent.SendControlRequest(cfg.StateDir, consent.ControlRequest{Action: "sessions"})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "sessions query failed: %s\n", resp.Error)
+		return 1
+	}
+	if *asJSON {
+		return writeJSONStdout(resp.Sessions)
+	}
+	if len(resp.Sessions) == 0 {
+		fmt.Println("No active remote sessions.")
+		return 0
+	}
+	for _, s := range resp.Sessions {
+		fmt.Printf("%s  kind=%-8s device=%-8s mode=%-10s target=%s expires=%s\n",
+			s.ID, s.Kind, s.DeviceID, s.Mode, s.Target, time.Unix(s.ExpiresAtUnix, 0).Format(time.RFC3339))
+	}
+	return 0
+}
+
+func cmdKick(args []string) int {
+	fs := flag.NewFlagSet("kick", flag.ContinueOnError)
+	cfgFlag := fs.String("config", "", "config file path")
+	systemScope := fs.Bool("system", false, "use system-wide config path")
+	sessionID := fs.String("session", "", "specific sessionId to terminate (omit or pass -all to kick all)")
+	all := fs.Bool("all", false, "terminate all active remote sessions")
+	reason := fs.String("reason", "local_operator_kick", "reason recorded in audit log")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfgPath, err := resolveConfigPath(*cfgFlag, *systemScope)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve config path: %v\n", err)
+		return 1
+	}
+	cfg, err := config.LoadForManagement(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		return 1
+	}
+	resp, err := consent.SendControlRequest(cfg.StateDir, consent.ControlRequest{
+		Action:    "kick",
+		SessionID: strings.TrimSpace(*sessionID),
+		All:       *all || strings.TrimSpace(*sessionID) == "",
+		Reason:    strings.TrimSpace(*reason),
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "kick failed: %s\n", resp.Error)
+		return 1
+	}
+	if *asJSON {
+		return writeJSONStdout(resp)
+	}
+	fmt.Printf("Terminated %d active remote session(s).\n", resp.Kicked)
+	return 0
+}
+
+func cmdAudit(args []string) int {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	cfgFlag := fs.String("config", "", "config file path")
+	systemScope := fs.Bool("system", false, "use system-wide config path")
+	limit := fs.Int("limit", 50, "maximum recent audit entries to display")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfgPath, err := resolveConfigPath(*cfgFlag, *systemScope)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve config path: %v\n", err)
+		return 1
+	}
+	cfg, err := config.LoadForManagement(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		return 1
+	}
+	entries, err := consent.NewAuditLogger(cfg.StateDir, nil).Tail(*limit)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read audit log: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		return writeJSONStdout(entries)
+	}
+	if len(entries) == 0 {
+		fmt.Println("No remote audit entries recorded.")
+		return 0
+	}
+	for _, e := range entries {
+		fmt.Printf("%s  event=%-14s kind=%-8s device=%-8s outcome=%s %s\n",
+			e.Timestamp, e.Event, e.Kind, e.DeviceID, e.Outcome, e.Detail)
+	}
+	return 0
 }

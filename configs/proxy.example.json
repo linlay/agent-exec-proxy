@@ -39,5 +39,48 @@
   },
   "receipts": {
     "ttlHours": 24
+  },
+  "remote": {
+    "consent": {
+      "requireExplicitGrant": true,
+      "timeoutSeconds": 30
+    },
+    "telemetry": {
+      "enabled": false
+    },
+    "desktop": {
+      "viewEnabled": false,
+      "controlEnabled": false,
+      "clipboardEnabled": false,
+      "rfbAddress": "127.0.0.1:5900",
+      "maxSessionMinutes": 30
+    },
+    "fileTransfer": {
+      "uploadEnabled": false,
+      "downloadEnabled": false,
+      "scope": "workspace_only",
+      "maxFileBytes": 2147483648
+    },
+    "ssh": {
+      "enabled": false,
+      "mode": "both",
+      "sshdAddress": "127.0.0.1:22",
+      "allowedUsers": [],
+      "allowRoot": false,
+      "maxSessionMinutes": 30,
+      "maxConcurrency": 2
+    },
+    "browser": {
+      "enabled": false,
+      "headlessDir": "",
+      "chromeBridge": false,
+      "maxSessionMinutes": 30
+    },
+    "computerUse": {
+      "enabled": false,
+      "allowedApps": [],
+      "blockedApps": [],
+      "maxSessionMinutes": 30
+    }
   }
 }
