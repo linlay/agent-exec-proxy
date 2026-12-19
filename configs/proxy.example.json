@@ -1,0 +1,43 @@
+{
+  "gatewayUrl": "https://gateway.example.com",
+  "deviceName": "dev-machine-b",
+  "allowedDevices": [],
+  "stateDir": "/var/lib/agent-exec-proxy",
+  "auth": {
+    "issuer": "https://www.zenmind.cc",
+    "clientId": "zenmind-exec-proxy",
+    "deviceAuthorizeUrl": "https://www.zenmind.cc/oauth2/device_authorization",
+    "authorizeUrl": "https://www.zenmind.cc/oauth2/authorize",
+    "tokenUrl": "https://www.zenmind.cc/oauth2/token",
+    "jwksUrl": "https://www.zenmind.cc/.well-known/jwks.json",
+    "userInfoUrl": "https://www.zenmind.cc/api/userinfo",
+    "revocationUrl": "https://www.zenmind.cc/oauth2/revoke",
+    "scope": "openid email profile offline_access"
+  },
+  "workspace": {
+    "id": "demo",
+    "root": "/srv/projects/demo",
+    "read": {
+      "enabled": true,
+      "maxFileBytes": 1048576,
+      "maxPageBytes": 65536
+    },
+    "write": {
+      "enabled": false,
+      "maxFileBytes": 1048576,
+      "allowCreateParents": false
+    }
+  },
+  "exec": {
+    "enabled": false,
+    "maxTimeoutSeconds": 60,
+    "maxOutputBytes": 262144,
+    "maxConcurrency": 4,
+    "sandbox": {
+      "policy": "required"
+    }
+  },
+  "receipts": {
+    "ttlHours": 24
+  }
+}

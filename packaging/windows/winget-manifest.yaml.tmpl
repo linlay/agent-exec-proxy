@@ -1,0 +1,16 @@
+PackageIdentifier: ZenMind.ExecProxy
+PackageVersion: __VERSION__
+PackageName: ZenMind Exec Proxy
+Publisher: ZenMind
+License: Apache-2.0
+ShortDescription: Outbound Device Link remote workspace execution proxy for ZenMind
+InstallerType: wix
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://downloads.zenmind.cc/exec-proxy/v__VERSION__/agent-exec-proxy-__VERSION__-windows-amd64.msi
+    InstallerSha256: __SHA256_WINDOWS_AMD64__
+  - Architecture: arm64
+    InstallerUrl: https://downloads.zenmind.cc/exec-proxy/v__VERSION__/agent-exec-proxy-__VERSION__-windows-arm64.msi
+    InstallerSha256: __SHA256_WINDOWS_ARM64__
+ManifestType: singleton
+ManifestVersion: 1.6.0

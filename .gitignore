@@ -1,0 +1,14 @@
+/build/
+/dist/
+/agent-exec-proxy
+/configs/*.json
+!/configs/*.example.json
+/.state/
+/identity/
+/workspace/
+.env
+*.pem
+*.key
+*.log
+*.test
+.DS_Store

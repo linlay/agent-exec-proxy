@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>ZenMind Exec Proxy __VERSION__</title>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+  <choices-outline>
+    <line choice="default">
+      <line choice="com.zenmind.exec-proxy"/>
+    </line>
+  </choices-outline>
+  <choice id="default"/>
+  <choice id="com.zenmind.exec-proxy" visible="false">
+    <pkg-ref id="com.zenmind.exec-proxy"/>
+  </choice>
+  <pkg-ref id="com.zenmind.exec-proxy" version="__VERSION__" onConclusion="none">agent-exec-proxy-component.pkg</pkg-ref>
+</installer-gui-script>

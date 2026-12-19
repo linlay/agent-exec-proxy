@@ -1,0 +1,43 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="ZenMind Exec Proxy"
+           Manufacturer="ZenMind"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="D9F1A8E2-4B7C-4F1D-9E6A-2C8B5A7D3E10"
+           Scope="perMachine">
+    <SummaryInformation Description="ZenMind Exec Proxy remote workspace execution agent" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of ZenMind Exec Proxy is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="ZenMindDir" Name="ZenMind">
+        <Directory Id="INSTALLFOLDER" Name="ExecProxy">
+          <Directory Id="CONFIGSFOLDER" Name="configs" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="A3C7E1B4-92D8-4A5F-B6E0-1F8D3C2A9B47">
+        <File Id="AgentExecProxyExe" Source="$(var.BinaryPath)" KeyPath="yes" />
+        <Environment Id="AddToSystemPath"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ConfigComponents" Directory="CONFIGSFOLDER">
+      <Component Id="ExampleConfig" Guid="6F2B4D89-1E3A-4C7B-8D92-5A1E7F0C4B38">
+        <File Id="ProxyExampleJson" Source="$(var.ExampleConfigPath)" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="ZenMind Exec Proxy" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="ConfigComponents" />
+    </Feature>
+  </Package>
+</Wix>

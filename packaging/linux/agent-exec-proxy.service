@@ -1,0 +1,15 @@
+[Unit]
+Description=ZenMind Exec Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/agent-exec-proxy serve -config /etc/agent-exec-proxy/proxy.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

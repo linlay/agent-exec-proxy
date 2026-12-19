@@ -1,0 +1,88 @@
+name: Build and Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.1"
+      - name: Vet and Test
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+  package-macos:
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.1"
+      - name: Build macOS .pkg (arm64, amd64, universal)
+        run: |
+          ARCH=arm64 bash packaging/macos/build-pkg.sh
+          ARCH=amd64 bash packaging/macos/build-pkg.sh
+          ARCH=universal bash packaging/macos/build-pkg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-packages
+          path: dist/packages/*.pkg*
+
+  package-linux:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.1"
+      - name: Install nfpm
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+      - name: Build Linux .deb and .rpm (amd64, arm64)
+        run: |
+          VERSION="$(cat VERSION)"
+          mkdir -p dist/packages
+          for arch in amd64 arm64; do
+            BIN="build/agent-exec-proxy-linux-${arch}"
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath \
+              -ldflags "-s -w -X github.com/linlay/agent-exec-proxy/internal/buildinfo.Version=${VERSION}" \
+              -o "${BIN}" ./cmd/agent-exec-proxy
+            VERSION="${VERSION}" ARCH="${arch}" BINARY_PATH="${BIN}" nfpm package -f packaging/linux/nfpm.yaml -p deb -t dist/packages/
+            VERSION="${VERSION}" ARCH="${arch}" BINARY_PATH="${BIN}" nfpm package -f packaging/linux/nfpm.yaml -p rpm -t dist/packages/
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/packages/*.{deb,rpm}
+
+  package-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.1"
+      - name: Install WiX Toolset
+        run: dotnet tool install --global wix
+      - name: Build Windows .msi (amd64, arm64)
+        shell: pwsh
+        run: |
+          ./packaging/windows/build-msi.ps1 -Arch amd64
+          ./packaging/windows/build-msi.ps1 -Arch arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: dist/packages/*.msi*

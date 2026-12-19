@@ -1,0 +1,35 @@
+name: "agent-exec-proxy"
+arch: "${ARCH}"
+platform: "linux"
+version: "${VERSION}"
+section: "utils"
+priority: "optional"
+maintainer: "ZenMind <support@zenmind.cc>"
+description: |
+  ZenMind Exec Proxy - remote execution proxy connecting a local workspace
+  over authenticated outbound Device Link without opening inbound ports.
+homepage: "https://www.zenmind.cc"
+license: "Apache-2.0"
+
+contents:
+  - src: "${BINARY_PATH}"
+    dst: /usr/bin/agent-exec-proxy
+    file_info:
+      mode: 0755
+  - src: ./configs/proxy.example.json
+    dst: /etc/agent-exec-proxy/proxy.example.json
+    type: config|noreplace
+    file_info:
+      mode: 0644
+  - src: ./packaging/linux/agent-exec-proxy.service
+    dst: /lib/systemd/system/agent-exec-proxy.service
+    file_info:
+      mode: 0644
+  - src: ./packaging/linux/agent-exec-proxy-user.service
+    dst: /usr/lib/systemd/user/agent-exec-proxy.service
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: ./packaging/linux/postinstall.sh
+  preremove: ./packaging/linux/preremove.sh

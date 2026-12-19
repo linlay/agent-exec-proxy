@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+mkdir -p /usr/local/bin
+ln -sf /Library/ZenMind/ExecProxy/bin/agent-exec-proxy /usr/local/bin/agent-exec-proxy
+exit 0
