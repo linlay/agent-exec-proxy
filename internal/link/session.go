@@ -143,20 +143,6 @@ func (s *session) enabledTools() []string {
 	return tools
 }
 
-func isRemoteOp(op string) bool {
-	switch op {
-	case opDeviceStatus, opRemoteSessions, opRemoteKick,
-		opTransferDescribe, opTransferList, opTransferUpload, opTransferDownload,
-		opDesktopDescribe, opDesktopOpen, opDesktopClose,
-		opSSHDescribe, opSSHOpen, opSSHClose,
-		opBrowserDescribe, opBrowserOpen, opBrowserExecute, opBrowserCancel, opBrowserEndLease, opBrowserCloseSession,
-		opComputerDescribe, opComputerAcquire, opComputerCall, opComputerRelease, opComputerInterrupt:
-		return true
-	default:
-		return false
-	}
-}
-
 func (s *session) handle(execCtx context.Context, f frame) frame {
 	if f.Frame != "request" || !jsonutil.ValidText(f.ID, 128) {
 		return f.fail(400, "invalid_request")
@@ -165,47 +151,18 @@ func (s *session) handle(execCtx context.Context, f frame) frame {
 		return f.fail(403, "forbidden")
 	}
 
-	switch {
-	case f.Type == opAgents || f.Type == opChats:
-		// Gateway pulls these two snapshots using the registered device as actor.
-		if f.Actor.Device != s.device {
-			return f.fail(403, "operation_forbidden")
-		}
-		return f.reply([]string{})
-
-	case f.Type == opDescribe || f.Type == opInvoke || f.Type == opCancel || f.Type == opStatus:
-		if f.Actor.Device == s.device {
-			return f.fail(403, "self_target_forbidden")
-		}
-		if !slices.Contains(s.cfg.AllowedDevices, f.Actor.Device) {
-			return f.fail(403, "forbidden")
-		}
-		if s.binding == "" {
-			return f.fail(403, "device_tools_unavailable")
-		}
-		if (f.Type == opCancel || f.Type == opStatus) && !s.allowsExec() {
-			return f.fail(403, "operation_forbidden")
-		}
-
-	case isRemoteOp(f.Type):
-		if f.Actor.Device == s.device {
-			return f.fail(403, "self_target_forbidden")
-		}
-		if !slices.Contains(s.cfg.AllowedDevices, f.Actor.Device) {
-			return f.fail(403, "forbidden")
-		}
-		if s.binding == "" {
-			return f.fail(403, "device_tools_unavailable")
-		}
-		if !s.allowsRemote() || s.remote == nil {
-			return f.fail(403, "operation_forbidden")
-		}
-		return s.handleRemote(execCtx, f)
-
-	default:
+	if f.Actor.Device == s.device {
+		return f.fail(403, "self_target_forbidden")
+	}
+	if !slices.Contains(s.cfg.AllowedDevices, f.Actor.Device) {
+		return f.fail(403, "forbidden")
+	}
+	if s.binding == "" {
+		return f.fail(403, "device_tools_unavailable")
+	}
+	if (f.Type == opCancel || f.Type == opStatus) && !s.allowsExec() {
 		return f.fail(403, "operation_forbidden")
 	}
-
 	switch f.Type {
 	case opDescribe:
 		return s.handleDescribe(f)
@@ -216,7 +173,10 @@ func (s *session) handle(execCtx context.Context, f frame) frame {
 	case opStatus:
 		return s.handleStatus(f)
 	default:
-		return f.fail(403, "operation_forbidden")
+		if !s.allowsRemote() || s.remote == nil {
+			return f.fail(403, "operation_forbidden")
+		}
+		return s.handleRemote(execCtx, f)
 	}
 }
 
@@ -764,7 +724,7 @@ func (s *session) handleRemote(execCtx context.Context, f frame) frame {
 		return finish(f.reply(map[string]any{"interrupted": s.remote.Computer.HumanInterrupt(req.Reason)}))
 
 	default:
-		return finish(f.fail(403, "operation_forbidden"))
+		return f.fail(403, "operation_forbidden")
 	}
 }
 
@@ -831,6 +791,9 @@ func (s *session) invokeWithReceipt(execCtx context.Context, f frame, call invoc
 	if s.receipts == nil {
 		return f.fail(500, "receipt_unavailable")
 	}
+	if call.IssuedAtUnix <= 0 {
+		return f.fail(400, "invalid_request")
+	}
 	digestInput, err := json.Marshal(struct {
 		Tool      string          `json:"tool"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -844,6 +807,7 @@ func (s *session) invokeWithReceipt(execCtx context.Context, f frame, call invoc
 	}
 
 	key := s.receiptKey(f.Actor.Device, call.RunID, call.ToolCallID)
+	key.IssuedAtUnix = call.IssuedAtUnix
 	lease, existing, err := s.receipts.Begin(execCtx, key, call.Tool, argsDigest)
 	if err != nil {
 		switch {

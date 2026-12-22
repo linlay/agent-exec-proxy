@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -143,5 +145,21 @@ func TestComputerUseGuardrailsBlocklistAndHumanWins(t *testing.T) {
 	})
 	if batchRes.ExecutionState != "interrupted_by_user" || drv.stepCount.Load() != 1 {
 		t.Fatalf("expected human preemption after step 1, got %+v stepsExecuted=%d", batchRes, drv.stepCount.Load())
+	}
+}
+
+func TestBatchStepIndex(t *testing.T) {
+	h := NewHost("", config.ComputerUseConfig{Enabled: true}, nil, nil, &mockDriver{})
+	a := Actor{Subject: "S", DeviceID: "1a"}
+	r, err := h.Acquire(t.Context(), a, AcquireRequest{ChatID: "c", RunID: "r", CallerKind: CallerKindUserMainRun})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{0, 9, 10, 19} {
+		args := `{"app":"Test","calls":[` + strings.Repeat(`{"tool":"click","arguments":{"element_index":"r1"}},`, n) + `{"tool":"invalid","arguments":{}}]}`
+		res := h.Call(t.Context(), a, CallRequest{RunID: "r", LeaseID: r.LeaseID, CallerKind: CallerKindUserMainRun, Tool: "batch", Arguments: json.RawMessage(args)})
+		if !strings.HasSuffix(res.Message, " at step "+strconv.Itoa(n)) {
+			t.Fatal(res)
+		}
 	}
 }

@@ -2,6 +2,8 @@ package execrunner
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -108,16 +110,39 @@ func TestRunnerExecuteOutputTruncationCancelAndSanitizedEnv(t *testing.T) {
 		t.Fatalf("expected prompt cancellation, got %+v in %s", cancelled, time.Since(start))
 	}
 
-	// 4. macOS Seatbelt sandbox blocks reading stateDir and writing outside workspace!
-	if runtime.GOOS == "darwin" && runner.Facts().Sandbox.Available {
+	// Exercise the actual enforced sandbox, using only temporary fixture files.
+	if runner.Facts().Sandbox.Enforced {
+		inside := runner.Execute(t.Context(), root, ExecArgs{Command: "printf OK > inside.txt && cat inside.txt"})
+		if inside.Result.ExitCode != 0 || !strings.Contains(inside.Result.Output, "OK") {
+			t.Fatalf("workspace unavailable: %+v", inside)
+		}
+		if runtime.GOOS == "darwin" {
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			testPort := listener.Addr().(*net.TCPAddr).Port
+			res := runner.Execute(t.Context(), root, ExecArgs{Command: fmt.Sprintf("/usr/bin/nc -z -w 1 127.0.0.1 %d", testPort)})
+			if res.Result.ExitCode == 0 {
+				t.Fatal("sandbox allowed local TCP")
+			}
+		}
 		readSecret := runner.Execute(t.Context(), root, ExecArgs{Command: "cat " + secretFile})
 		if readSecret.Result.ExitCode == 0 || strings.Contains(readSecret.Result.Output, "TOP_SECRET") {
-			t.Fatalf("seatbelt failed to block reading stateDir: %+v", readSecret)
+			t.Fatalf("sandbox failed to block reading stateDir: %+v", readSecret)
 		}
-		outsidePath := filepath.Join(t.TempDir(), "escape.txt")
+		outsidePath := filepath.Join(t.TempDir(), "outside.txt")
+		if err := os.WriteFile(outsidePath, []byte("OUTSIDE_MARKER"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		read := runner.Execute(t.Context(), root, ExecArgs{Command: "cat " + outsidePath})
+		if read.Result.ExitCode == 0 || strings.Contains(read.Result.Output, "OUTSIDE_MARKER") {
+			t.Fatal("sandbox allowed reading a file outside workspace")
+		}
 		writeOutside := runner.Execute(t.Context(), root, ExecArgs{Command: "echo nope > " + outsidePath})
 		if writeOutside.Result.ExitCode == 0 {
-			t.Fatalf("seatbelt failed to block writing outside workspace: %+v", writeOutside)
+			t.Fatalf("sandbox failed to block writing outside workspace: %+v", writeOutside)
 		}
 	}
 }

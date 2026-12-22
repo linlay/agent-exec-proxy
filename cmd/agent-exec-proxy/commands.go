@@ -211,8 +211,12 @@ func cmdInit(args []string) int {
 	fmt.Println("\nNext steps:")
 	fmt.Printf("  1. agent-exec-proxy login -config %q\n", cfgPath)
 	fmt.Printf("  2. agent-exec-proxy devices list -config %q\n", cfgPath)
-	fmt.Printf("  3. agent-exec-proxy devices allow <controllerDeviceId> -config %q\n", cfgPath)
-	fmt.Printf("  4. agent-exec-proxy service install -config %q\n", cfgPath)
+	fmt.Printf("  3. agent-exec-proxy devices allow -config %q <controllerDeviceId>\n", cfgPath)
+	scope := ""
+	if *systemScope {
+		scope = " -system"
+	}
+	fmt.Printf("  4. agent-exec-proxy service install%s -config %q\n", scope, cfgPath)
 	return 0
 }
 
@@ -483,6 +487,8 @@ func cmdDevices(args []string) int {
 	}
 }
 
+const execWarning = "Remote shell commands can read and modify the entire workspace. Without an enforced sandbox they have the service account's file and network access."
+
 func cmdCheck(args []string) int {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	cfgFlag := fs.String("config", "", "config file path")
@@ -511,6 +517,9 @@ func cmdCheck(args []string) int {
 		mode = "remote-v2-enabled"
 	} else if cfg.WantsExecProtocol() {
 		mode = "exec-enabled"
+	}
+	if cfg.ExecEnabled() {
+		fmt.Fprintln(os.Stderr, execWarning)
 	}
 	fmt.Printf("configuration OK (workspace %s, %s, offline)\n", cfg.Workspace.ID, mode)
 	return 0
@@ -562,6 +571,9 @@ func cmdDoctor(args []string) int {
 	report["activeGrantsCount"] = len(activeGrants)
 	report["identity"] = mgr.Snapshot()
 	report["runtime"] = runner.Facts()
+	if cfg.ExecEnabled() {
+		report["execWarning"] = execWarning
+	}
 	report["capabilities"] = caps.Report()
 	report["telemetry"] = remoteSvc.Telemetry.Snapshot("", remoteSvc.Consent, caps)
 	report["remote"] = map[string]any{
@@ -580,6 +592,9 @@ func cmdDoctor(args []string) int {
 	fmt.Printf("Config:   OK (%s)\n", cfgPath)
 	fmt.Printf("Identity: %s (subject=%s)\n", snap.Status, snap.Subject)
 	fmt.Printf("Devices:  %d authorized controllers, %d active remote grants\n", len(cfg.AllowedDevices), len(activeGrants))
+	if cfg.ExecEnabled() {
+		fmt.Fprintln(os.Stderr, execWarning)
+	}
 	fmt.Printf("Shell:    %s (available=%t)\n", facts.Shell.Dialect, facts.Shell.Available)
 	fmt.Printf("Sandbox:  %s (policy=%s, available=%t, enforced=%t)\n", facts.Sandbox.Backend, facts.Sandbox.Policy, facts.Sandbox.Available, facts.Sandbox.Enforced)
 	fmt.Printf("Remote:   telemetry=%t desktop=%t transfer=%t ssh=%t browser=%t computer=%t\n",
@@ -753,6 +768,7 @@ func cmdServe(args []string) int {
 		if err != nil {
 			return err
 		}
+		go rcpts.RunMaintenance(ctx)
 		runner := execrunner.New(cfg.Exec, cfg.Workspace.Root, cfg.StateDir, cfgPath)
 		remoteSvc := buildRemoteServices(cfg)
 		if stopIPC, ipcErr := consent.StartControlServer(ctx, cfg.StateDir, remoteSvc.Consent); ipcErr != nil {
@@ -767,6 +783,9 @@ func cmdServe(args []string) int {
 			Capabilities: caps,
 			Remote:       remoteSvc,
 		})
+		if cfg.ExecEnabled() {
+			logger.Warn(execWarning, "enforced", runner.Facts().Sandbox.Enforced)
+		}
 		logger.Info("agent-exec-proxy starting",
 			"version", buildinfo.Version,
 			"workspaceId", cfg.Workspace.ID,

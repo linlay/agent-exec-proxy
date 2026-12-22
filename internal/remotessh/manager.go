@@ -82,7 +82,6 @@ func (m *Manager) Describe() DescribeResult {
 		MaxSessionMinutes: m.cfg.MaxSessionMinutes,
 		MaxConcurrency:    m.cfg.MaxConcurrency,
 	}
-
 }
 
 func (m *Manager) Open(ctx context.Context, actor Actor, req OpenRequest) (OpenResult, error) {

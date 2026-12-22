@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/linlay/agent-exec-proxy/internal/remotessh"
 	"github.com/linlay/agent-exec-proxy/internal/telemetry"
 	"github.com/linlay/agent-exec-proxy/internal/transfer"
+	"github.com/linlay/agent-exec-proxy/internal/workspace"
 )
 
 type staticTokens struct {
@@ -153,7 +155,7 @@ func TestLinkSession(t *testing.T) {
 			t.Fatal("unexpected registration", first, payload)
 		}
 		previousID = first.ID
-		send(first.reply(map[string]string{"deviceId": "2b", "subject": "account-subject", "fileSession": "unused", "toolProtocol": ReadProtocol}))
+		send(first.reply(map[string]string{"deviceId": "2b", "subject": "account-subject", "toolProtocol": ReadProtocol}))
 
 		exchange := func(op, device string, params any) frame {
 			t.Helper()
@@ -167,13 +169,6 @@ func TestLinkSession(t *testing.T) {
 				t.Fatal("invalid correlation", resp)
 			}
 			return resp
-		}
-
-		for _, op := range []string{opAgents, opChats} {
-			f := exchange(op, "2b", nil)
-			if f.Frame != "response" || string(f.Data) != "[]" {
-				t.Fatal(f)
-			}
 		}
 
 		desc := exchange(opDescribe, "1a", struct{}{})
@@ -308,12 +303,13 @@ func TestExecProtocolWriteReceiptsAndConcurrentCancel(t *testing.T) {
 
 	// 1. file_write with ifAbsent creates file and persists idempotent receipt.
 	writeCall := invocation{
-		RunID:       "run-1",
-		ToolCallID:  "write-1",
-		WorkspaceID: "demo",
-		BindingID:   descData.BindingID,
-		Tool:        "file_write",
-		Arguments:   json.RawMessage(`{"filePath":"@workspace/new/out.txt","content":"hello\n","ifAbsent":true}`),
+		IssuedAtUnix: time.Now().Unix(),
+		RunID:        "run-1",
+		ToolCallID:   "write-1",
+		WorkspaceID:  "demo",
+		BindingID:    descData.BindingID,
+		Tool:         "file_write",
+		Arguments:    json.RawMessage(`{"filePath":"@workspace/new/out.txt","content":"hello\n","ifAbsent":true}`),
 	}
 	send(frame{Frame: "request", Type: opInvoke, ID: "w1", Actor: &actor{"sub-1", "1a"}, Payload: encode(t, writeCall)})
 	wResp := read()
@@ -343,12 +339,13 @@ func TestExecProtocolWriteReceiptsAndConcurrentCancel(t *testing.T) {
 		sleepCmd = `{"command":"Start-Sleep -Seconds 10"}`
 	}
 	bashCall := invocation{
-		RunID:       "run-1",
-		ToolCallID:  "bash-1",
-		WorkspaceID: "demo",
-		BindingID:   descData.BindingID,
-		Tool:        "bash",
-		Arguments:   json.RawMessage(sleepCmd),
+		IssuedAtUnix: time.Now().Unix(),
+		RunID:        "run-1",
+		ToolCallID:   "bash-1",
+		WorkspaceID:  "demo",
+		BindingID:    descData.BindingID,
+		Tool:         "bash",
+		Arguments:    json.RawMessage(sleepCmd),
 	}
 	send(frame{Frame: "request", Type: opInvoke, ID: "b1", Actor: &actor{"sub-1", "1a"}, Payload: encode(t, bashCall)})
 	time.Sleep(150 * time.Millisecond)
@@ -813,8 +810,17 @@ func TestRemoteV2ProtocolEndToEnd(t *testing.T) {
 		t.Fatalf("expected kicked=1, got %+v %s", kickResp, kickResp.Data)
 	}
 
+	if reopened := rpc(opBrowserOpen, remotebrowser.OpenRequest{Session: bSess, RunID: "run-2", LeaseID: "lease-2"}); reopened.Frame != "response" {
+		t.Fatal("reopen failed", reopened.Type)
+	}
 	conn.CloseNow()
 	<-done
+	for deadline := time.Now().Add(2 * time.Second); len(ctrl.ActiveSessions()) != 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("browser session survived link disconnect")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	// Reject an acknowledgement for a different protocol.
 	done2 := make(chan error, 1)
@@ -833,5 +839,61 @@ func TestRemoteV2ProtocolEndToEnd(t *testing.T) {
 	}
 	if err := <-done2; err == nil {
 		t.Fatal("accepted mismatched protocol")
+	}
+}
+
+func TestWritePayloadLimits(t *testing.T) {
+	cfg := sampleConfig(t)
+	cfg.Workspace.Write.Enabled = true
+	root, err := os.OpenRoot(cfg.Workspace.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	store, err := receipt.NewFileStore(cfg.StateDir, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newSession(cfg, "sub", "2b", "binding", ExecProtocol, root, store, nil, nil, nil)
+	if s.pathMutex("@workspace/Dir/File") != s.pathMutex("dir/file") {
+		t.Fatal("path aliases must serialize")
+	}
+	call := invocation{RunID: "run", ToolCallID: "write", WorkspaceID: "demo", BindingID: "binding", Tool: "file_write"}
+	send := func() frame {
+		return s.handle(t.Context(), frame{Frame: "request", Type: opInvoke, ID: "1", Actor: &actor{"sub", "1a"}, Payload: encode(t, call)})
+	}
+	args := workspace.WriteArgs{FilePath: "out.txt", IfAbsent: true, Content: "first"}
+	call.Arguments = encode(t, args)
+	if r := send(); r.Type != "invalid_request" {
+		t.Fatalf("missing issue time: %v", r)
+	}
+	call.IssuedAtUnix = time.Now().Unix()
+	args.Content = strings.Repeat("\n", config.DefaultWriteMaxFileBytes)
+	call.Arguments = encode(t, args)
+	if r := send(); r.Frame != "response" || !bytes.Contains(r.Data, []byte("\"created\":true")) {
+		t.Fatalf("full size write: %v %s", r.Type, r.Data)
+	}
+	if data, err := root.ReadFile("out.txt"); err != nil || string(data) != args.Content {
+		t.Fatalf("write content mismatch: %d, %v", len(data), err)
+	}
+	call.ToolCallID = "too-large"
+	args.Content += "x"
+	call.Arguments = encode(t, args)
+	if r := send(); !bytes.Contains(r.Data, []byte("file_too_large")) {
+		t.Fatalf("decoded size: %v %s", r.Type, r.Data)
+	}
+	for _, tool := range []string{"file_read", "bash"} {
+		call.Tool = tool
+		call.Arguments = encode(t, map[string]string{"command": strings.Repeat("x", maxInvokePayloadBytes)})
+		if r := send(); r.Code != 413 {
+			t.Fatalf("oversize %s: %v", tool, r.Type)
+		}
+	}
+	s.cfg.Workspace.Write.MaxFileBytes = 4096
+	call.Tool = "file_write"
+	args.Content = strings.Repeat("<", 20000)
+	call.Arguments = encode(t, args)
+	if r := send(); r.Code != 413 {
+		t.Fatalf("oversize envelope: %v", r.Type)
 	}
 }

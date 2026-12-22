@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=agent-exec-proxy
+StateDirectory=agent-exec-proxy
+StateDirectoryMode=0700
 ExecStart=/usr/bin/agent-exec-proxy serve -config /etc/agent-exec-proxy/proxy.json
 Restart=on-failure
 RestartSec=5

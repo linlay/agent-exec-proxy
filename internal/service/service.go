@@ -101,6 +101,9 @@ func RenderSystemdUnit(spec Spec) (string, error) {
 	}
 	b.WriteString("\n[Service]\n")
 	b.WriteString("Type=simple\n")
+	if spec.SystemScope {
+		b.WriteString("User=agent-exec-proxy\nStateDirectory=agent-exec-proxy\nStateDirectoryMode=0700\n")
+	}
 	fmt.Fprintf(&b, "ExecStart=%s serve -config %s\n", systemdQuote(spec.BinaryPath), systemdQuote(spec.ConfigPath))
 	b.WriteString("Restart=on-failure\n")
 	b.WriteString("RestartSec=5\n")

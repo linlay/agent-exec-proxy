@@ -35,6 +35,11 @@ func TestSSHAuthorizationAndPlatformGuard(t *testing.T) {
 	if runtime.GOOS == "linux" && err.Error() != "ssh_user_forbidden" {
 		t.Fatalf("expected ssh_user_forbidden on linux, got %v", err)
 	}
+	if runtime.GOOS == "linux" {
+		if _, err := mgr.Open(t.Context(), Actor{}, OpenRequest{Mode: "tunnel", User: "dev"}); err == nil || err.Error() != "invalid_ssh_mode" {
+			t.Fatalf("unexpected mode accepted: %v", err)
+		}
+	}
 	if runtime.GOOS != "linux" && err.Error() != "ssh_unsupported_platform" {
 		t.Fatalf("expected ssh_unsupported_platform on %s, got %v", runtime.GOOS, err)
 	}

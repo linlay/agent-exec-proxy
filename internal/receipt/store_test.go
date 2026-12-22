@@ -17,6 +17,7 @@ func sampleKey(callID string) Key {
 		WorkspaceID:  "demo",
 		RunID:        "run-1",
 		ToolCallID:   callID,
+		IssuedAtUnix: 1_700_000_000,
 	}
 }
 
@@ -102,5 +103,54 @@ func TestReceiptIdempotencyConflictRestartAndExpiry(t *testing.T) {
 	expiredRec, found, err := restarted.Lookup(key)
 	if err != nil || !found || expiredRec.Status != StatusExpired {
 		t.Fatalf("expected lookup expired, got found=%t rec=%+v err=%v", found, expiredRec, err)
+	}
+}
+
+func TestReceiptMaintenance(t *testing.T) {
+	key := sampleKey("completed")
+	now := time.Unix(key.IssuedAtUnix, 0)
+	s, err := NewFileStore(t.TempDir(), time.Hour, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(k Key) *Lease {
+		l, _, err := s.Begin(t.Context(), k, "bash", "hash")
+		if err != nil || l == nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	future := sampleKey("future")
+	future.IssuedAtUnix += 61
+	if _, _, err := s.Begin(t.Context(), future, "bash", "hash"); !errors.Is(err, ErrExpired) {
+		t.Fatal("future call accepted", err)
+	}
+	active := sampleKey("active")
+	running := start(active)
+	if _, err := start(key).Finish(StatusCompleted, json.RawMessage("{}"), ""); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Hour)
+	if err := s.sweep(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if rec, found, err := s.readRecordLocked(key.ID()); err != nil || !found || rec.Status != StatusExpired || len(rec.Payload) != 0 {
+		t.Fatal(rec, err)
+	}
+	now = now.Add(maxReplayAge)
+	if err := s.sweep(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := s.Lookup(key); err != nil || found {
+		t.Fatal("expired record not collected", err)
+	}
+	if _, _, err := s.Begin(t.Context(), key, "bash", "hash"); !errors.Is(err, ErrExpired) {
+		t.Fatal("collected call replayed", err)
+	}
+	if rec, found, err := s.Lookup(active); err != nil || !found || rec.Status != StatusRunning {
+		t.Fatal("inflight record lost", err)
+	}
+	if _, err := running.Finish(StatusCompleted, nil, ""); err != nil {
+		t.Fatal(err)
 	}
 }

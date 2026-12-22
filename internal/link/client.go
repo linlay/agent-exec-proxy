@@ -213,7 +213,6 @@ func (c *Client) Connect(ctx context.Context) error {
 
 	connCtx, cancelConn := context.WithCancel(ctx)
 	defer func() {
-		cancelConn()
 		c.setStatus(ConnectionStatus{
 			Connected: false,
 			DeviceID:  sess.device,
@@ -273,6 +272,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	var inFlightBytes atomic.Int64
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	defer cancelConn()
 
 	for {
 		var req frame
@@ -304,9 +304,13 @@ func (c *Client) Connect(ctx context.Context) error {
 			defer inFlightBytes.Add(-size)
 			defer wg.Done()
 			defer func() { <-sem }()
-			// Use parent ctx (not connCtx) so in-flight side effects finish committing receipts
-			// cleanly on transient disconnects; explicit /api/tools/cancel cancels the specific call.
-			resp := sess.handle(ctx, inbound)
+			// Remote sessions end with the authenticated connection. Workspace
+			// side effects finish committing their receipts across a disconnect.
+			execCtx := connCtx
+			if inbound.Type == opInvoke {
+				execCtx = ctx
+			}
+			resp := sess.handle(execCtx, inbound)
 			if connCtx.Err() == nil {
 				_ = writeFrame(resp)
 			}
@@ -368,10 +372,6 @@ func FetchDevices(ctx context.Context, cfg config.Config, tokens TokenProvider, 
 		var msg frame
 		if err := wsjson.Read(opCtx, conn, &msg); err != nil {
 			return nil, "", errors.New("gateway closed before returning device list")
-		}
-		if msg.Frame == "request" && (msg.Type == opAgents || msg.Type == opChats) {
-			_ = wsjson.Write(opCtx, conn, msg.reply([]string{}))
-			continue
 		}
 		if msg.ID != reqID {
 			continue

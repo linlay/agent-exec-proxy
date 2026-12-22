@@ -6,10 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/linlay/agent-exec-proxy/internal/state"
@@ -32,8 +34,7 @@ type ControlResponse struct {
 }
 
 // ControlSocketPath returns the AF_UNIX control socket path for stateDir.
-// If stateDir/control.sock exceeds the portable AF_UNIX sun_path limit (104 bytes on macOS),
-// it falls back to a deterministic owner-only directory derived from sha256(stateDir).
+// Long Linux paths stay under stateDir even with systemd PrivateTmp.
 func ControlSocketPath(stateDir string) string {
 	canonical := stateDir
 	if abs, err := filepath.Abs(stateDir); err == nil {
@@ -43,7 +44,7 @@ func ControlSocketPath(stateDir string) string {
 		canonical = resolved
 	}
 	direct := filepath.Join(canonical, "control.sock")
-	if len(direct) <= maxUnixSocketPathBytes {
+	if runtime.GOOS == "linux" || len(direct) <= maxUnixSocketPathBytes {
 		return direct
 	}
 	sum := sha256.Sum256([]byte(canonical))
@@ -58,6 +59,19 @@ func ControlSocketPath(stateDir string) string {
 	return direct
 }
 
+// Linux can resolve a short /proc alias relative to an open directory descriptor.
+// Hold it through bind/dial only. The socket itself remains in stateDir.
+func unixAddress(path string) (string, func(), error) {
+	if runtime.GOOS != "linux" || len(path) <= maxUnixSocketPathBytes {
+		return path, func() {}, nil
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return "", nil, err
+	}
+	return fmt.Sprintf("/proc/self/fd/%d/control.sock", dir.Fd()), func() { _ = dir.Close() }, nil
+}
+
 // StartControlServer binds an owner-only local AF_UNIX socket for stateDir
 // so local CLI commands (like `agent-exec-proxy kick`) can inspect or terminate
 // active remote sessions without opening any network port.
@@ -68,24 +82,31 @@ func StartControlServer(ctx context.Context, stateDir string, ctrl *Controller) 
 		return nil, err
 	}
 	_ = os.Remove(sockPath)
-	ln, err := net.Listen("unix", sockPath)
+	addr, release, err := unixAddress(sockPath)
 	if err != nil {
 		return nil, err
 	}
-	_ = state.RestrictFileOwner(sockPath)
-
-	cleanup := func() {
-		_ = ln.Close()
-		_ = os.Remove(sockPath)
-		if sockDir != stateDir {
-			_ = os.Remove(sockDir)
-		}
+	defer release()
+	ln, err := net.Listen("unix", addr)
+	if err != nil {
+		return nil, err
+	}
+	// The fd number in addr may be reused by the time the listener closes.
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	if err := state.RestrictFileOwner(sockPath); err != nil {
+		ln.Close()
+		os.Remove(sockPath)
+		return nil, err
 	}
 
-	go func() {
-		<-ctx.Done()
-		cleanup()
-	}()
+	cleanup := sync.OnceFunc(func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		if runtime.GOOS != "linux" && sockDir != stateDir {
+			_ = os.Remove(sockDir)
+		}
+	})
+	context.AfterFunc(ctx, cleanup)
 
 	go func() {
 		for {
@@ -133,7 +154,12 @@ func handleControlConn(conn net.Conn, ctrl *Controller) {
 
 func SendControlRequest(stateDir string, req ControlRequest) (ControlResponse, error) {
 	sockPath := ControlSocketPath(stateDir)
-	conn, err := net.DialTimeout("unix", sockPath, 3*time.Second)
+	addr, release, err := unixAddress(sockPath)
+	if err != nil {
+		return ControlResponse{}, err
+	}
+	defer release()
+	conn, err := net.DialTimeout("unix", addr, 3*time.Second)
 	if err != nil {
 		return ControlResponse{}, errors.New("proxy control socket unavailable (is agent-exec-proxy serve running?)")
 	}

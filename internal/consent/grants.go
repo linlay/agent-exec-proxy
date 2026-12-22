@@ -167,10 +167,7 @@ func (s *GrantStore) Match(req AuthRequest) (Grant, bool) {
 		if !modeMatches(g.Kind, g.Mode, req.Mode) {
 			continue
 		}
-		if g.User != "" && g.User != req.User {
-			continue
-		}
-		if g.Kind == KindSSH && g.User != req.User {
+		if (g.Kind == KindSSH || g.User != "") && g.User != req.User {
 			continue
 		}
 		if g.App != "" && g.App != req.App {

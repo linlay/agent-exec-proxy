@@ -18,10 +18,6 @@ import (
 
 func TestRFBViewOnlyFilterDropsKeyPointerAndClipboard(t *testing.T) {
 	var in bytes.Buffer
-	// Handshake: Version(12B) + SecType(1=None) + ClientInit(1B)
-	in.WriteString("RFB 003.008\n")
-	in.WriteByte(1)
-	in.WriteByte(1)
 	// FramebufferUpdateRequest (type 3 + 9 bytes) -> MUST pass.
 	fbReq := []byte{3, 0, 0, 0, 0, 0, 0, 10, 0, 10}
 	in.Write(fbReq)
@@ -35,13 +31,10 @@ func TestRFBViewOnlyFilterDropsKeyPointerAndClipboard(t *testing.T) {
 	in.Write(fbReq)
 
 	var out bytes.Buffer
-	if err := copyFilteredRFBClientToServer(&out, &in, false, false); err != nil {
+	if err := (&rfbFilter{}).clientMessages(&out, &in, false); err != io.EOF {
 		t.Fatal(err)
 	}
 	var want bytes.Buffer
-	want.WriteString("RFB 003.008\n")
-	want.WriteByte(1)
-	want.WriteByte(1)
 	want.Write(fbReq)
 	want.Write(fbReq)
 	if !bytes.Equal(out.Bytes(), want.Bytes()) {
@@ -116,5 +109,77 @@ func TestDesktopControlSessionPreemptionAndKillSwitch(t *testing.T) {
 	// Kill switch terminates the session cleanly.
 	if n := ctrl.KickAll("user_stop"); n != 1 {
 		t.Fatalf("expected 1 kicked desktop session, got %d", n)
+	}
+}
+
+type rfbSide struct {
+	io.Reader
+	io.Writer
+}
+
+func TestFilteredHandshakeAndClipboard(t *testing.T) {
+	for _, tc := range []struct{ version, serverAuth, clientAuth string }{
+		{"003", "\x00\x00\x00\x01", ""},
+		{"003", "\x00\x00\x00\x02" + "0123456789abcdef" + "\x00\x00\x00\x00", "0123456789abcdef"},
+		{"007", "\x01\x01", "\x01"},
+		{"008", "\x01\x01\x00\x00\x00\x00", "\x01"},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			version := "RFB 003." + tc.version + "\n"
+			init := make([]byte, 24)
+			init[4] = 32
+			init[23] = 3
+			clientHello := version + tc.clientAuth + "\x01"
+			serverHello := version + tc.serverAuth + string(init) + "vnc"
+			// A raw pixel with value 3 must not be confused with ServerCutText.
+			update := []byte{0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 3, 0, 1, 2}
+			cut := []byte{3, 0, 0, 0, 0, 0, 0, 3, 'a', 'b', 'c'}
+			var toClient, toServer bytes.Buffer
+			client := rfbSide{bytes.NewBufferString(clientHello), &toClient}
+			server := rfbSide{bytes.NewBufferString(serverHello + string(update) + string(cut) + "\x02"), &toServer}
+			var f rfbFilter
+			if err := f.handshake(client, server); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.serverMessages(client, server); err != io.EOF {
+				t.Fatal(err)
+			}
+			if toServer.String() != clientHello || toClient.String() != serverHello+string(update)+"\x02" {
+				t.Fatal("unexpected handshake, clipboard, or frame corruption")
+			}
+		})
+	}
+}
+
+func TestFilteredControl(t *testing.T) {
+	var f rfbFilter
+	var out bytes.Buffer
+	// Tight is unsupported. Keep raw, control inputs, and no clipboard.
+	enc := []byte{2, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 0}
+	key := []byte{4, 1, 0, 0, 0, 0, 0, 'x'}
+	text := []byte{6, 0, 0, 0, 0, 0, 0, 1, 'y'}
+	if err := f.clientMessages(&out, bytes.NewReader(append(append(enc, key...), text...)), true); err != io.EOF {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out.Bytes(), append([]byte{2, 0, 0, 1, 0, 0, 0, 0}, key...)) {
+		t.Fatal(out.Bytes())
+	}
+	m := NewManager("", config.DesktopConfig{ViewEnabled: true, ClipboardEnabled: true}, nil, nil, nil)
+	if _, err := m.Open(t.Context(), Actor{}, OpenRequest{Mode: "view_only", Clipboard: true}); err == nil || err.Error() != "desktop_clipboard_disabled" {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]byte{{3, 0, 0, 0, 255, 255, 255, 255}, {99}, {0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 7}} {
+		if f.serverMessages(io.Discard, bytes.NewReader(bad)) != errRFB {
+			t.Fatal("accepted unsupported message")
+		}
+	}
+}
+
+func TestFilteredRFBRejectsVersionMismatch(t *testing.T) {
+	var sent bytes.Buffer
+	client := rfbSide{bytes.NewBufferString("RFB 003.008\n"), io.Discard}
+	server := rfbSide{bytes.NewBufferString("RFB 003.003\n"), &sent}
+	if err := (&rfbFilter{}).handshake(client, server); err != errRFB || sent.Len() != 0 {
+		t.Fatalf("forwarded inconsistent negotiation: %q %v", sent.String(), err)
 	}
 }

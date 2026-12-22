@@ -52,8 +52,10 @@ cp "$ROOT_DIR/packaging/linux/preremove.sh" "$STAGE/control/prerm"
 chmod 0755 "$STAGE/control/postinst" "$STAGE/control/prerm"
 
 printf '2.0\n' > "$STAGE/debian-binary"
-COPYFILE_DISABLE=1 tar -C "$STAGE/control" -czf "$STAGE/control.tar.gz" .
-COPYFILE_DISABLE=1 tar -C "$STAGE/data" -czf "$STAGE/data.tar.gz" .
+# dpkg rejects PAX extended headers, including macOS file attributes.
+for part in control data; do
+  COPYFILE_DISABLE=1 tar --format=ustar --owner=0 --group=0 -C "$STAGE/$part" -czf "$STAGE/$part.tar.gz" .
+done
 
 OUT_DEB="$OUT_DIR/agent-exec-proxy_${VERSION}_linux_${ARCH}.deb"
 rm -f "$OUT_DEB"

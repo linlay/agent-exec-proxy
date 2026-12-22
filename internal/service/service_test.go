@@ -28,7 +28,11 @@ func TestRenderDefinitions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`ExecStart="/usr/bin/agent-exec-proxy" serve -config "/etc/agent-exec-proxy/proxy.json"`, "WantedBy=multi-user.target", "NoNewPrivileges=yes"} {
+	userUnit, err := RenderSystemdUnit(Spec{BinaryPath: "/usr/bin/agent-exec-proxy", ConfigPath: "/home/dev/proxy.json"})
+	if err != nil || strings.Contains(userUnit, "User=") || strings.Contains(userUnit, "StateDirectory=") || !strings.Contains(userUnit, "WantedBy=default.target") {
+		t.Fatalf("invalid user unit: %v %s", err, userUnit)
+	}
+	for _, want := range []string{`ExecStart="/usr/bin/agent-exec-proxy" serve -config "/etc/agent-exec-proxy/proxy.json"`, "WantedBy=multi-user.target", "User=agent-exec-proxy", "StateDirectoryMode=0700", "PrivateTmp=yes", "NoNewPrivileges=yes"} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
 		}

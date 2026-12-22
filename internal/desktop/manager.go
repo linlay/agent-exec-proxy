@@ -5,15 +5,11 @@ package desktop
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"sync"
 	"time"
-
-	"github.com/coder/websocket"
 
 	"github.com/linlay/agent-exec-proxy/internal/config"
 	"github.com/linlay/agent-exec-proxy/internal/consent"
@@ -61,11 +57,11 @@ type OpenResult struct {
 }
 
 type Manager struct {
-	gatewayURL      string
-	cfg             config.DesktopConfig
-	consent         *consent.Controller
-	httpClient      *http.Client
-	onHumanPreempt  func(reason string)
+	gatewayURL     string
+	cfg            config.DesktopConfig
+	consent        *consent.Controller
+	httpClient     *http.Client
+	onHumanPreempt func(reason string)
 
 	mu            sync.Mutex
 	activeControl string
@@ -120,8 +116,7 @@ func (m *Manager) Open(ctx context.Context, actor Actor, req OpenRequest) (OpenR
 	default:
 		return OpenResult{}, errors.New("invalid_desktop_mode")
 	}
-	allowClipboard := req.Clipboard && m.cfg.ClipboardEnabled
-	if req.Clipboard && !m.cfg.ClipboardEnabled {
+	if req.Clipboard && (!m.cfg.ClipboardEnabled || mode != "control") {
 		return OpenResult{}, errors.New("desktop_clipboard_disabled")
 	}
 	if m.cfg.RFBAddress == "" {
@@ -214,13 +209,13 @@ func (m *Manager) Open(ctx context.Context, actor Actor, req OpenRequest) (OpenR
 		defer finish("desktop_stream_closed")
 		defer localConn.Close()
 		defer wsConn.CloseNow()
-		_ = bridgeRFB(sessCtx, wsConn, localConn, allowInput, allowClipboard)
+		_ = bridgeRFB(sessCtx, wsConn, localConn, allowInput, req.Clipboard)
 	}()
 
 	return OpenResult{
 		SessionID:     snap.ID,
 		Mode:          mode,
-		Clipboard:     allowClipboard,
+		Clipboard:     req.Clipboard,
 		Backend:       "rfb-loopback",
 		ExpiresAtUnix: snap.ExpiresAtUnix,
 	}, nil
@@ -231,202 +226,6 @@ func (m *Manager) Close(sessionID string) bool {
 		return false
 	}
 	return m.consent.Kick(sessionID, "remote_close")
-}
-
-// bridgeRFB proxies a VNC/RFB stream, enforcing view-only and clipboard filtering
-// on client->server RFB frames when interactive input or clipboard is disabled.
-func bridgeRFB(ctx context.Context, wsConn *websocket.Conn, rfbConn net.Conn, allowInput, allowClipboard bool) error {
-	if allowInput && allowClipboard {
-		return streamrelay.BridgeConn(ctx, wsConn, rfbConn)
-	}
-	bCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	netWS := websocket.NetConn(bCtx, wsConn, websocket.MessageBinary)
-	var closeOnce sync.Once
-	closeBoth := func() {
-		closeOnce.Do(func() {
-			cancel()
-			_ = netWS.Close()
-			_ = rfbConn.Close()
-		})
-	}
-	defer closeBoth()
-
-	go func() {
-		<-bCtx.Done()
-		closeBoth()
-	}()
-
-	errCh := make(chan error, 2)
-	// Server -> Client: raw display framebuffer updates pass through unmodified.
-	go func() {
-		_, err := io.Copy(netWS, rfbConn)
-		closeBoth()
-		errCh <- err
-	}()
-	// Client -> Server: enforce RFB protocol filtering for input and clipboard messages.
-	go func() {
-		err := copyFilteredRFBClientToServer(rfbConn, netWS, allowInput, allowClipboard)
-		closeBoth()
-		errCh <- err
-	}()
-
-	err1 := <-errCh
-	err2 := <-errCh
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if err1 != nil {
-		return err1
-	}
-	return err2
-}
-
-// copyFilteredRFBClientToServer negotiates standard RFB 3.x client handshake
-// (SecurityType 1=None or 2=VNC Auth) and then filters Client-to-Server messages,
-// dropping KeyEvent(4), PointerEvent(5), and ClientCutText(6) according to policy.
-func copyFilteredRFBClientToServer(dst io.Writer, src io.Reader, allowInput, allowClipboard bool) error {
-	// 1. Client ProtocolVersion: 12 bytes ("RFB 003.008\n").
-	var ver [12]byte
-	if _, err := io.ReadFull(src, ver[:]); err != nil {
-		return err
-	}
-	if _, err := dst.Write(ver[:]); err != nil {
-		return err
-	}
-	// 2. Client SecurityType selection (RFB 3.7/3.8): 1 byte.
-	var secType [1]byte
-	if _, err := io.ReadFull(src, secType[:]); err != nil {
-		return err
-	}
-	switch secType[0] {
-	case 1: // None
-		if _, err := dst.Write(secType[:]); err != nil {
-			return err
-		}
-	case 2: // VNC Authentication (16-byte DES response)
-		if _, err := dst.Write(secType[:]); err != nil {
-			return err
-		}
-		var challengeResp [16]byte
-		if _, err := io.ReadFull(src, challengeResp[:]); err != nil {
-			return err
-		}
-		if _, err := dst.Write(challengeResp[:]); err != nil {
-			return err
-		}
-	default:
-		// Refuse opaque/encrypted RFB auth types when view-only filtering is required
-		// so uninspectable input frames cannot bypass policy.
-		return errors.New("unsupported RFB security type for filtered view-only bridge")
-	}
-	// 3. ClientInit: 1 byte (shared-flag).
-	var clientInit [1]byte
-	if _, err := io.ReadFull(src, clientInit[:]); err != nil {
-		return err
-	}
-	if _, err := dst.Write(clientInit[:]); err != nil {
-		return err
-	}
-
-	// 4. Filtered RFB Client-to-Server message loop.
-	var msgType [1]byte
-	for {
-		if _, err := io.ReadFull(src, msgType[:]); err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			return err
-		}
-		switch msgType[0] {
-		case 0: // SetPixelFormat (1 + 19 bytes)
-			var rest [19]byte
-			if _, err := io.ReadFull(src, rest[:]); err != nil {
-				return err
-			}
-			if err := writeAll(dst, msgType[:], rest[:]); err != nil {
-				return err
-			}
-		case 2: // SetEncodings (1 + 1 pad + 2 count + 4*count)
-			var hdr [3]byte
-			if _, err := io.ReadFull(src, hdr[:]); err != nil {
-				return err
-			}
-			count := int(binary.BigEndian.Uint16(hdr[1:3]))
-			if count > 1024 {
-				return errors.New("excessive RFB encodings")
-			}
-			encs := make([]byte, count*4)
-			if _, err := io.ReadFull(src, encs); err != nil {
-				return err
-			}
-			if err := writeAll(dst, msgType[:], hdr[:], encs); err != nil {
-				return err
-			}
-		case 3: // FramebufferUpdateRequest (1 + 9 bytes)
-			var rest [9]byte
-			if _, err := io.ReadFull(src, rest[:]); err != nil {
-				return err
-			}
-			if err := writeAll(dst, msgType[:], rest[:]); err != nil {
-				return err
-			}
-		case 4: // KeyEvent (1 + 7 bytes)
-			var rest [7]byte
-			if _, err := io.ReadFull(src, rest[:]); err != nil {
-				return err
-			}
-			if allowInput {
-				if err := writeAll(dst, msgType[:], rest[:]); err != nil {
-					return err
-				}
-			}
-		case 5: // PointerEvent (1 + 5 bytes)
-			var rest [5]byte
-			if _, err := io.ReadFull(src, rest[:]); err != nil {
-				return err
-			}
-			if allowInput {
-				if err := writeAll(dst, msgType[:], rest[:]); err != nil {
-					return err
-				}
-			}
-		case 6: // ClientCutText (1 + 3 pad + 4 length + text)
-			var hdr [7]byte
-			if _, err := io.ReadFull(src, hdr[:]); err != nil {
-				return err
-			}
-			textLen := int(binary.BigEndian.Uint32(hdr[3:7]))
-			if textLen > 4<<20 {
-				return errors.New("RFB clipboard payload too large")
-			}
-			text := make([]byte, textLen)
-			if _, err := io.ReadFull(src, text); err != nil {
-				return err
-			}
-			if allowClipboard {
-				if err := writeAll(dst, msgType[:], hdr[:], text); err != nil {
-					return err
-				}
-			}
-		default:
-			// Drop/close unknown client extension messages when filtering is enforced.
-			return errors.New("unsupported RFB client message in filtered mode")
-		}
-	}
-}
-
-func writeAll(dst io.Writer, chunks ...[]byte) error {
-	for _, c := range chunks {
-		if len(c) == 0 {
-			continue
-		}
-		if _, err := dst.Write(c); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func isLoopbackHostPort(addr string) bool {

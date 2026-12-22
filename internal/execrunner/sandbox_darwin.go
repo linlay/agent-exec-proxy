@@ -47,6 +47,12 @@ func (r *Runner) wrapWithSandbox(bin string, args []string, _, tempDir string) (
 	var sb strings.Builder
 	sb.WriteString("(version 1)\n")
 	sb.WriteString("(allow default)\n")
+	sb.WriteString("(deny network*)\n")
+	sb.WriteString("(deny file-read*)\n")
+	sb.WriteString("(import \"dyld-support.sb\")\n")
+	sb.WriteString("(allow file-read-metadata)\n")
+	sb.WriteString("(allow file-read* (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/usr\") (subpath \"/System/Library\") (subpath \"/private/var/db/timezone\") (subpath \"/dev\") (literal \"/private/etc/localtime\"))\n")
+	fmt.Fprintf(&sb, "(allow file-read* (literal %s) (subpath %s) (subpath %s))\n", sbplQuote(bin), sbplQuote(ws), sbplQuote(tmp))
 	sb.WriteString("(deny file-write*)\n")
 	sb.WriteString("(allow file-write*\n")
 	sb.WriteString("  (literal \"/dev/null\")\n")

@@ -185,9 +185,13 @@ func (c *Controller) StartSession(parent context.Context, req AuthRequest, grant
 		once.Do(func() {
 			stop()
 			c.mu.Lock()
+			_, active := c.sessions[id]
 			delete(c.sessions, id)
 			c.mu.Unlock()
 			cancel()
+			if !active {
+				return
+			}
 			c.audit.Record(AuditEntry{
 				Event: "session_end", Kind: req.Kind, SessionID: id, GrantID: grantID,
 				Subject: req.Subject, DeviceID: req.DeviceID, Mode: req.Mode, Target: req.Target,

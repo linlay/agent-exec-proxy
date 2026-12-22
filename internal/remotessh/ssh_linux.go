@@ -7,11 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"os/user"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -40,9 +40,7 @@ func (m *Manager) openPlatformSession(ctx context.Context, authReq consent.AuthR
 	go func() {
 		defer func() { <-m.sem }()
 		defer finish("pty_closed")
-		_ = bridgePTY(sessCtx, wsConn, ptmx)
-		// Interactive shells can ignore SIGTERM. Always reap the session leader.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		bridgePTY(sessCtx, wsConn, ptmx, cmd.Process.Pid)
 		_ = cmd.Wait()
 	}()
 	return OpenResult{
@@ -174,45 +172,38 @@ func setPTYSize(ptmx *os.File, cols, rows uint16) error {
 }
 
 // bridgePTY relays binary terminal I/O frames and JSON text resize control frames.
-func bridgePTY(ctx context.Context, wsConn *websocket.Conn, ptmx *os.File) error {
+func bridgePTY(ctx context.Context, wsConn *websocket.Conn, ptmx *os.File, pid int) {
 	bCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	context.AfterFunc(bCtx, func() {
-		_ = ptmx.Close()
-		_ = wsConn.CloseNow()
-	})
-
-	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
 	// PTY -> WebSocket binary frames.
-	go func() {
+	wg.Go(func() {
+		defer cancel()
 		buf := make([]byte, 32<<10)
 		for {
 			n, err := ptmx.Read(buf)
 			if n > 0 {
 				if wErr := wsConn.Write(bCtx, websocket.MessageBinary, buf[:n]); wErr != nil {
-					errCh <- wErr
 					return
 				}
 			}
 			if err != nil {
-				errCh <- err
 				return
 			}
 		}
-	}()
+	})
 
 	// WebSocket -> PTY (binary = stdin bytes, text = JSON control such as resize).
-	go func() {
+	wg.Go(func() {
+		defer cancel()
 		for {
 			msgType, data, err := wsConn.Read(bCtx)
 			if err != nil {
-				errCh <- err
 				return
 			}
 			switch msgType {
 			case websocket.MessageBinary:
 				if _, wErr := ptmx.Write(data); wErr != nil {
-					errCh <- wErr
 					return
 				}
 			case websocket.MessageText:
@@ -226,13 +217,13 @@ func bridgePTY(ctx context.Context, wsConn *websocket.Conn, ptmx *os.File) error
 				}
 			}
 		}
-	}()
+	})
 
-	err1 := <-errCh
-	cancel()
-	<-errCh
-	if errors.Is(err1, io.EOF) || ctx.Err() != nil {
-		return nil
-	}
-	return err1
+	// Interrupt both pumps before joining them, including when a foreground
+	// command is silent or the terminal write buffer is full.
+	<-bCtx.Done()
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	_ = ptmx.Close()
+	_ = wsConn.CloseNow()
+	wg.Wait()
 }

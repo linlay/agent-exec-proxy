@@ -13,8 +13,6 @@ const (
 	RemoteProtocol = buildinfo.RemoteProtocol
 
 	opRegister = "link.register"
-	opAgents   = "/api/agents"
-	opChats    = "/api/chats"
 	opDevices  = "/api/devices"
 	opDescribe = "/api/tools/describe"
 	opInvoke   = "/api/tools/invoke"
@@ -75,13 +73,14 @@ type frame struct {
 }
 
 type invocation struct {
-	RunID       string          `json:"runId"`
-	ToolCallID  string          `json:"toolCallId"`
-	WorkspaceID string          `json:"workspaceId"`
-	BindingID   string          `json:"bindingId"`
-	Tool        string          `json:"tool"`
-	Arguments   json.RawMessage `json:"arguments"`
-	TimeoutMS   int64           `json:"timeoutMs,omitempty"`
+	RunID        string          `json:"runId"`
+	ToolCallID   string          `json:"toolCallId"`
+	WorkspaceID  string          `json:"workspaceId"`
+	BindingID    string          `json:"bindingId"`
+	Tool         string          `json:"tool"`
+	Arguments    json.RawMessage `json:"arguments"`
+	IssuedAtUnix int64           `json:"issuedAtUnix,omitempty"`
+	TimeoutMS    int64           `json:"timeoutMs,omitempty"`
 }
 
 type callRefPayload struct {

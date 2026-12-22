@@ -10,17 +10,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/linlay/agent-exec-proxy/internal/config"
 	"github.com/linlay/agent-exec-proxy/internal/jsonutil"
 	"github.com/linlay/agent-exec-proxy/internal/state"
 )
 
 const receiptSchemaVersion = 1
+
+// Keep only the replay guard through the longest permitted receipt lifetime.
+// Older requests must be rejected by their original issue time, even after GC.
+const maxReplayAge = config.MaxReceiptTTLHours * time.Hour
+const clockSkewSeconds = 60
 
 type Status string
 
@@ -46,6 +54,7 @@ type Key struct {
 	WorkspaceID  string
 	RunID        string
 	ToolCallID   string
+	IssuedAtUnix int64 // immutable across retries, not part of ID
 }
 
 func (k Key) ID() string {
@@ -134,7 +143,7 @@ type FileStore struct {
 
 func NewFileStore(stateDir string, ttl time.Duration, now func() time.Time) (*FileStore, error) {
 	if ttl <= 0 {
-		ttl = 24 * time.Hour
+		ttl = config.DefaultReceiptTTLHours * time.Hour
 	}
 	if now == nil {
 		now = time.Now
@@ -145,11 +154,11 @@ func NewFileStore(stateDir string, ttl time.Duration, now func() time.Time) (*Fi
 	}
 	s := &FileStore{
 		dir:      dir,
-		ttl:      ttl,
+		ttl:      min(ttl, maxReplayAge),
 		now:      now,
 		inflight: map[string]*inflightEntry{},
 	}
-	if err := s.recoverUnfinished(); err != nil {
+	if err := s.sweep(context.Background(), true); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -159,36 +168,82 @@ func (s *FileStore) recordPath(keyID string) string {
 	return filepath.Join(s.dir, "rcpt-"+keyID+".json")
 }
 
-// recoverUnfinished marks any running receipt from a previous process lifetime as unknown.
-func (s *FileStore) recoverUnfinished() error {
-	entries, err := os.ReadDir(s.dir)
+// RunMaintenance bounds disk use without holding the ledger lock across a scan.
+func (s *FileStore) RunMaintenance(ctx context.Context) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := s.sweep(ctx, false); err != nil && ctx.Err() == nil {
+				slog.Warn("receipt cleanup failed", "error", err)
+			}
+		}
+	}
+}
+
+func (s *FileStore) sweep(ctx context.Context, startup bool) error {
+	d, err := os.Open(s.dir)
 	if err != nil {
 		return err
 	}
-	nowUnix := s.now().Unix()
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasPrefix(e.Name(), "rcpt-") || !strings.HasSuffix(e.Name(), ".json") {
-			continue
+	defer d.Close()
+	for {
+		entries, err := d.ReadDir(128)
+		if err == io.EOF {
+			return nil
 		}
-		p := filepath.Join(s.dir, e.Name())
-		data, err := os.ReadFile(p)
 		if err != nil {
-			continue
+			return err
 		}
-		var rec Record
-		if err := jsonutil.StrictDecode(data, &rec); err != nil || rec.SchemaVersion != receiptSchemaVersion {
-			continue
-		}
-		if rec.Status == StatusRunning {
-			rec.Status = StatusUnknown
-			rec.UpdatedAtUnix = nowUnix
-			rec.ErrorCode = "interrupted_by_restart"
-			if err := s.writeRecordLocked(rec); err != nil {
+		for _, e := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			name := e.Name()
+			if !e.Type().IsRegular() || !strings.HasPrefix(name, "rcpt-") || !strings.HasSuffix(name, ".json") {
+				continue
+			}
+			id := name[5 : len(name)-5]
+			if len(id) != 64 {
+				continue
+			}
+			if err := s.maintainRecord(id, startup); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+}
+
+func (s *FileStore) maintainRecord(id string, startup bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inflight[id] != nil {
+		return nil
+	}
+	rec, found, err := s.readRecordLocked(id)
+	// Preserve unreadable records so Begin still fails closed.
+	if err != nil || !found {
+		return nil
+	}
+	now := s.now()
+	switch {
+	case now.Unix() >= rec.ExpiresAtUnix && now.Unix() >= rec.CreatedAtUnix+int64(maxReplayAge/time.Second)+clockSkewSeconds:
+		return os.Remove(s.recordPath(id))
+	case now.Unix() >= rec.ExpiresAtUnix && rec.Status != StatusExpired:
+		rec.Status = StatusExpired
+		rec.Payload = nil
+		rec.ErrorCode = "receipt_expired"
+	case startup && rec.Status == StatusRunning:
+		rec.Status = StatusUnknown
+		rec.ErrorCode = "interrupted_by_restart"
+	default:
+		return nil
+	}
+	rec.UpdatedAtUnix = now.Unix()
+	return s.writeRecordLocked(rec)
 }
 
 func (s *FileStore) readRecordLocked(keyID string) (Record, bool, error) {
@@ -243,6 +298,10 @@ func (s *FileStore) Begin(ctx context.Context, key Key, tool, argsSHA256 string)
 		return nil, nil, err
 	}
 	now := s.now()
+	if key.IssuedAtUnix <= now.Add(-s.ttl).Unix() || key.IssuedAtUnix > now.Unix()+clockSkewSeconds {
+		s.mu.Unlock()
+		return nil, nil, ErrExpired
+	}
 	if found {
 		if existing.ArgsSHA256 != argsSHA256 {
 			s.mu.Unlock()

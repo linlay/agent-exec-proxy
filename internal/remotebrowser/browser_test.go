@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/linlay/agent-exec-proxy/internal/config"
@@ -38,10 +40,10 @@ func (m *mockWorker) Execute(_ context.Context, req Request) (Result, error) {
 	}, nil
 }
 
-func (m *mockWorker) Cancel(_ context.Context, _ CancelRequest) (bool, error)    { return true, nil }
+func (m *mockWorker) Cancel(_ context.Context, _ CancelRequest) (bool, error)     { return true, nil }
 func (m *mockWorker) EndLease(_ context.Context, _ EndLeaseRequest) (bool, error) { return true, nil }
-func (m *mockWorker) CloseSession(_ context.Context, _ string) error             { return nil }
-func (m *mockWorker) Close() error                                               { return nil }
+func (m *mockWorker) CloseSession(_ context.Context, _ string) error              { return nil }
+func (m *mockWorker) Close() error                                                { return nil }
 
 func makeTestPNG(t *testing.T, w, h int) []byte {
 	t.Helper()
@@ -59,7 +61,7 @@ func TestVerifyHeadlessBundleIntegrity(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "worker.cjs"), entry, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "node"), node, 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "node.exe"), node, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	hash := func(b []byte) string {
@@ -71,11 +73,11 @@ func TestVerifyHeadlessBundleIntegrity(t *testing.T) {
 		Protocol:   ProtocolVersion,
 		Version:    "1.0.0",
 		NodeSource: "bundled",
-		NodeBin:    "node",
+		NodeBin:    "node.exe",
 		Entrypoint: "worker.cjs",
 		Files: map[string]string{
 			"worker.cjs": hash(entry),
-			"node":       hash(node),
+			"node.exe":   hash(node),
 		},
 	})
 	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), manifest, 0o644); err != nil {
@@ -84,6 +86,22 @@ func TestVerifyHeadlessBundleIntegrity(t *testing.T) {
 
 	if _, err := VerifyHeadlessBundle(dir); err != nil {
 		t.Fatalf("expected valid bundle, got %v", err)
+	}
+	var incomplete BundleManifest
+	if err := json.Unmarshal(manifest, &incomplete); err != nil {
+		t.Fatal(err)
+	}
+	delete(incomplete.Files, "node.exe")
+	bad, _ := json.Marshal(incomplete)
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), bad, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHost("", config.BrowserConfig{Enabled: true, HeadlessDir: dir}, nil, nil, nil)
+	if d := h.Describe(); d.HeadlessReady || len(d.Backends) != 0 || d.HeadlessDetail == "" {
+		t.Fatalf("unverified runtime advertised as ready: %+v", d)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), manifest, 0600); err != nil {
+		t.Fatal(err)
 	}
 	// Tamper with worker.cjs -> MUST fail integrity verification.
 	if err := os.WriteFile(filepath.Join(dir, "worker.cjs"), []byte("tampered"), 0o644); err != nil {
@@ -153,4 +171,87 @@ func TestBrowserHostLeasesScreenshotAndIsolation(t *testing.T) {
 	if closed, err := host.CloseSession(t.Context(), actor, CloseSessionRequest{SessionID: "bs-1"}); err != nil || !closed.Closed {
 		t.Fatalf("close session failed: %+v %v", closed, err)
 	}
+}
+
+type discardPipe struct{ io.Writer }
+
+func (discardPipe) Close() error { return nil }
+
+func TestProcessWorkerConcurrentIDs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewProcessWorker("")
+		p.cmd = &exec.Cmd{}
+		p.stdin = discardPipe{io.Discard}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		for range 64 {
+			go p.call(ctx, "execute", nil, nil)
+		}
+		synctest.Wait()
+		if len(p.pending) != 64 {
+			t.Fatalf("only %d distinct pending requests", len(p.pending))
+		}
+		cancel()
+		synctest.Wait()
+		if len(p.pending) != 0 {
+			t.Fatal("pending requests after cancellation")
+		}
+	})
+}
+
+type blockingWorker struct {
+	mockWorker
+	ready  chan struct{}
+	closed int
+}
+
+func (w *blockingWorker) OpenSession(ctx context.Context, req OpenRequest) (Connection, error) {
+	<-w.ready
+	return w.mockWorker.OpenSession(ctx, req)
+}
+
+func (w *blockingWorker) Execute(ctx context.Context, _ Request) (Result, error) {
+	<-ctx.Done()
+	return Result{}, ctx.Err()
+}
+
+func (w *blockingWorker) CloseSession(context.Context, string) error {
+	w.closed++
+	return nil
+}
+
+func TestConcurrentOpenAndSessionExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := consent.NewController(nil, nil, consent.ControllerOptions{})
+		worker := &blockingWorker{ready: make(chan struct{})}
+		host := NewHost("", config.BrowserConfig{Enabled: true, MaxSessionMinutes: 1}, ctrl, nil, worker)
+		actor := Actor{Subject: "s", DeviceID: "a"}
+		req := OpenRequest{Session: Session{ID: "session", Backend: BackendHeadless, Subject: "s"}, RunID: "run", LeaseID: "lease"}
+		var first OpenResult
+		var err error
+		go func() { first, err = host.Open(t.Context(), actor, req) }()
+		synctest.Wait()
+		if _, e := host.Open(t.Context(), actor, req); e == nil || e.Error() != "browser_session_busy" {
+			t.Fatalf("duplicate open: %v", e)
+		}
+		close(worker.ready)
+		synctest.Wait()
+		if err != nil || len(ctrl.ActiveSessions()) != 1 {
+			t.Fatalf("open: %v, sessions %v", err, ctrl.ActiveSessions())
+		}
+		call := Request{Lease: first.Lease}
+		done := make(chan struct{})
+		go func() { defer close(done); _, _ = host.Execute(t.Context(), actor, call) }()
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("expired execution still running")
+		}
+		if _, err := host.Execute(t.Context(), actor, call); err == nil || len(ctrl.ActiveSessions()) != 0 || worker.closed != 1 || len(host.sessions) != 0 {
+			t.Fatalf("expired lease still usable or leaked: %v, closed %d", err, worker.closed)
+		}
+	})
 }

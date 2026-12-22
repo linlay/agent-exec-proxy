@@ -262,7 +262,7 @@ func validateCommandText(cmd string) string {
 }
 
 func buildSanitizedEnv(tempDir string) []string {
-	allow := []string{"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "HOME", "USER", "LOGNAME"}
+	allow := []string{"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "USER", "LOGNAME"}
 	if runtime.GOOS == "windows" {
 		allow = append(allow, "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
 	}
@@ -273,6 +273,7 @@ func buildSanitizedEnv(tempDir string) []string {
 		}
 	}
 	env = append(env,
+		"HOME="+tempDir,
 		"TMPDIR="+tempDir,
 		"TEMP="+tempDir,
 		"TMP="+tempDir,

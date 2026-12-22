@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 
@@ -41,6 +42,12 @@ func runSystemctl(systemScope bool, args ...string) (string, error) {
 }
 
 func Install(spec Spec) error {
+	if spec.SystemScope {
+		u, err := user.Lookup("agent-exec-proxy")
+		if err != nil || u.Uid == "0" {
+			return fmt.Errorf("system service requires a non-root agent-exec-proxy account (created by the Linux package)")
+		}
+	}
 	path, err := unitPath(spec.SystemScope)
 	if err != nil {
 		return err

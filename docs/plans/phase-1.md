@@ -45,13 +45,13 @@ agent-exec-proxy/
 ## 3. Plan B 远端工具执行闭环
 
 - **并发调度与协议协商（`internal/link`）**：
-  - 仅读模式声明 `workspace-read-v1`（向后兼容现有 Gateway）；开启写或 Shell 声明 `workspace-exec-v1`，Gateway 仅确认 `workspace-read-v1` 时自动降级只读，绝不越权执行副作用。
+  - 只读、执行和远控分别声明 `workspace-read-v1`、`workspace-exec-v1` 和 `workspace-remote-v2`，只接受 Gateway 对同一协议的确认。
   - 读循环仅做校验派发；有界并发执行池（总并发默认 256，单路径写互斥，Shell 并发默认 4）+ 单一串行 WebSocket writer。
-  - 支持 `/api/tools/describe`（含 OS/Arch/Shell/Sandbox/Limits 事实，绝不暴露宿主绝对路径）、`/api/tools/invoke`（32 KiB 载荷上限、绑定/账号/白名单/非自调用核验）、`/api/tools/cancel`、`/api/tools/status`。
+  - 支持 `/api/tools/describe`（含 OS/Arch/Shell/Sandbox/Limits 事实，绝不暴露宿主绝对路径）、`/api/tools/invoke`（普通载荷上限 32 KiB，`file_write` 按文件上限的 6 倍加 64 KiB 校验 JSON、绑定/账号/白名单/非自调用核验）、`/api/tools/cancel`、`/api/tools/status`。
 - **持久收据（`internal/receipt`）**：
   - 唯一键 `sha256(gateway, subject, sourceDevice, targetDevice, workspaceId, runId, toolCallId)` + 规范参数摘要 `argsSha256`。
   - 副作用前先 `fsync` 落盘 `running`；同键同参在途共享结果、终态直接复放；同键异参返回 `409 receipt_conflict`；进程重启将遗留 `running` 标为 `unknown`（禁止重放）；超过 TTL 拒绝过期重放（`409 receipt_expired`）。
-  - 默认采用纯 Go 文件型原子账本，接口可替换。
+  - `file_write` 和 `bash` 必须携带首次调用的 `issuedAtUnix`（Unix 秒）。启动时和每小时清理过期结果，7 天加 60 秒后回收防重放记录。
 - **受控工作区读写（`internal/workspace`）**：
   - `file_read`：保持 `os.Root` 边界、1 MiB 文件 / 64 KiB 单页、UTF-8 与 SHA-256 快照；补齐 Windows Reparse Point/Junction 检测、UNC 路径与保留设备名拒绝。
   - `file_write`（默认关闭）：强制互斥 `ifAbsent: true`（独占新建，可选安全建父目录）或 `expectedFile: {path, sha256}`（临写复验，冲突返回 `file_modified_since_read`）；同目录临时文件 `Sync` + 跨平台原子替换，返回新 `fileSnapshot`。

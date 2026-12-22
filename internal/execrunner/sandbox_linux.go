@@ -39,14 +39,22 @@ func (r *Runner) wrapWithSandbox(bin string, args []string, cwd, tempDir string)
 	wrapped := []string{
 		"--die-with-parent",
 		"--new-session",
-		"--ro-bind", "/", "/",
+		"--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-net",
+		"--cap-drop", "ALL",
+		"--ro-bind", "/usr", "/usr",
+		"--ro-bind", "/bin", "/bin",
+		"--ro-bind-try", "/sbin", "/sbin",
+		"--ro-bind-try", "/lib", "/lib",
+		"--ro-bind-try", "/lib64", "/lib64",
+		"--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
+		"--ro-bind", bin, bin,
 		"--dev", "/dev",
 		"--proc", "/proc",
 		"--tmpfs", "/tmp",
 		"--bind", tempDir, tempDir,
 		"--bind", ws, ws,
 	}
-	// Hide stateDir and config file directory/mount behind an empty read-only tmpfs.
+	// Mask state and config even when placed inside a runtime directory.
 	if st != "" && st != "/" {
 		wrapped = append(wrapped, "--tmpfs", st)
 	}
