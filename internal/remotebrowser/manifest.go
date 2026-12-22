@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -24,10 +25,10 @@ type BundleManifest struct {
 }
 
 type VerifiedBundle struct {
-	Dir        string
-	Manifest   BundleManifest
-	NodePath   string
-	EntryPath  string
+	Dir       string
+	Manifest  BundleManifest
+	NodePath  string
+	EntryPath string
 }
 
 // VerifyHeadlessBundle validates a locked browser-worker bundle directory inside os.Root
@@ -56,8 +57,8 @@ func VerifyHeadlessBundle(dir string) (VerifiedBundle, error) {
 	if _, ok := m.Files[m.Entrypoint]; !ok {
 		return VerifiedBundle{}, errors.New("headless manifest missing entrypoint digest")
 	}
-	if m.NodeSource == "bundled" && m.NodeBin == "" {
-		return VerifiedBundle{}, errors.New("bundled headless worker missing nodeBin")
+	if _, ok := m.Files[m.NodeBin]; m.NodeSource != "bundled" || m.NodeBin == "" || !ok {
+		return VerifiedBundle{}, errors.New("headless worker requires a bundled nodeBin with digest")
 	}
 
 	for rel, expectedSHA := range m.Files {
@@ -89,13 +90,13 @@ func VerifyHeadlessBundle(dir string) (VerifiedBundle, error) {
 	if err != nil {
 		return VerifiedBundle{}, errors.New("invalid entrypoint path")
 	}
-	nodePath := ""
-	if m.NodeBin != "" {
-		nodeLocal, err := filepath.Localize(m.NodeBin)
-		if err != nil {
-			return VerifiedBundle{}, errors.New("invalid nodeBin path")
-		}
-		nodePath = filepath.Join(root.Name(), nodeLocal)
+	nodeLocal, err := filepath.Localize(m.NodeBin)
+	if err != nil {
+		return VerifiedBundle{}, errors.New("invalid nodeBin path")
+	}
+	nodePath := filepath.Join(root.Name(), nodeLocal)
+	if _, err := exec.LookPath(nodePath); err != nil {
+		return VerifiedBundle{}, errors.New("bundled nodeBin is not executable")
 	}
 	return VerifiedBundle{
 		Dir:       root.Name(),

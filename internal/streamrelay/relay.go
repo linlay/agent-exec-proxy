@@ -114,14 +114,8 @@ func PostHTTP(ctx context.Context, gatewayOrigin, ticketURL, contentType string,
 	return nil
 }
 
-// BridgeConn proxies raw bytes bidirectionally between an outbound WSS ticket stream
-// and a local net.Conn (e.g., loopback VNC or loopback sshd) until either side closes or ctx cancels.
-func BridgeConn(ctx context.Context, wsConn *websocket.Conn, local net.Conn) error {
-	return BridgeReadWriteCloser(ctx, wsConn, local)
-}
-
-// BridgeReadWriteCloser proxies raw binary bytes between wsConn and rw (such as a net.Conn or PTY).
-func BridgeReadWriteCloser(ctx context.Context, wsConn *websocket.Conn, rw io.ReadWriteCloser) error {
+// BridgeConn proxies a raw loopback RFB connection until either side closes.
+func BridgeConn(ctx context.Context, wsConn *websocket.Conn, rw net.Conn) error {
 	bCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 

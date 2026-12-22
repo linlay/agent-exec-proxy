@@ -178,13 +178,16 @@ func (c *Controller) StartSession(parent context.Context, req AuthRequest, grant
 		Subject: req.Subject, DeviceID: req.DeviceID, Mode: req.Mode, Target: req.Target, Outcome: "started",
 	})
 
+	// Timeout and parent cancellation must tear down the same resources as a kick.
+	stop := context.AfterFunc(sessCtx, func() { c.Kick(id, sessCtx.Err().Error()) })
 	var once sync.Once
 	finish := func(reason string) {
 		once.Do(func() {
-			cancel()
+			stop()
 			c.mu.Lock()
 			delete(c.sessions, id)
 			c.mu.Unlock()
+			cancel()
 			c.audit.Record(AuditEntry{
 				Event: "session_end", Kind: req.Kind, SessionID: id, GrantID: grantID,
 				Subject: req.Subject, DeviceID: req.DeviceID, Mode: req.Mode, Target: req.Target,
@@ -226,40 +229,20 @@ func (c *Controller) Kick(sessionID, reason string) bool {
 	if !ok {
 		return false
 	}
-	if entry.onKick != nil {
-		entry.onKick()
-	}
-	entry.cancel()
-	c.audit.Record(AuditEntry{
-		Event: "session_kick", Kind: entry.snap.Kind, SessionID: sessionID,
-		Subject: entry.snap.Subject, DeviceID: entry.snap.DeviceID,
-		Outcome: "kicked", Detail: reason,
-	})
+	c.terminate(entry, reason)
 	return true
 }
 
-func (c *Controller) KickKind(kind Kind, reason string) int {
-	c.mu.Lock()
-	var targets []*activeEntry
-	for id, e := range c.sessions {
-		if e.snap.Kind == kind {
-			targets = append(targets, e)
-			delete(c.sessions, id)
-		}
+func (c *Controller) terminate(e *activeEntry, reason string) {
+	e.cancel()
+	if e.onKick != nil {
+		e.onKick()
 	}
-	c.mu.Unlock()
-	for _, e := range targets {
-		if e.onKick != nil {
-			e.onKick()
-		}
-		e.cancel()
-		c.audit.Record(AuditEntry{
-			Event: "session_kick", Kind: e.snap.Kind, SessionID: e.snap.ID,
-			Subject: e.snap.Subject, DeviceID: e.snap.DeviceID,
-			Outcome: "kicked", Detail: reason,
-		})
-	}
-	return len(targets)
+	c.audit.Record(AuditEntry{
+		Event: "session_kick", Kind: e.snap.Kind, SessionID: e.snap.ID,
+		Subject: e.snap.Subject, DeviceID: e.snap.DeviceID,
+		Outcome: "kicked", Detail: reason,
+	})
 }
 
 func (c *Controller) KickAll(reason string) int {
@@ -271,15 +254,7 @@ func (c *Controller) KickAll(reason string) int {
 	}
 	c.mu.Unlock()
 	for _, e := range targets {
-		if e.onKick != nil {
-			e.onKick()
-		}
-		e.cancel()
-		c.audit.Record(AuditEntry{
-			Event: "session_kick", Kind: e.snap.Kind, SessionID: e.snap.ID,
-			Subject: e.snap.Subject, DeviceID: e.snap.DeviceID,
-			Outcome: "kicked", Detail: reason,
-		})
+		c.terminate(e, reason)
 	}
 	return len(targets)
 }

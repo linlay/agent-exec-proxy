@@ -7,11 +7,11 @@ import (
 	"errors"
 	"io"
 	"os/exec"
+	"strconv"
 	"sync"
-	"time"
 )
 
-// WorkerBackend abstracts the browser worker process or extension bridge.
+// WorkerBackend abstracts the browser worker process.
 type WorkerBackend interface {
 	OpenSession(ctx context.Context, req OpenRequest) (Connection, error)
 	Execute(ctx context.Context, req Request) (Result, error)
@@ -22,11 +22,11 @@ type WorkerBackend interface {
 }
 
 type workerEnvelope struct {
-	ID      string          `json:"id"`
-	Method  string          `json:"method,omitempty"`
-	Params  json.RawMessage `json:"params,omitempty"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *Failure        `json:"error,omitempty"`
+	ID     string          `json:"id"`
+	Method string          `json:"method,omitempty"`
+	Params json.RawMessage `json:"params,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *Failure        `json:"error,omitempty"`
 }
 
 // ProcessWorker manages a manifest-verified headless browser-worker process over private stdio NDJSON.
@@ -60,9 +60,6 @@ func (p *ProcessWorker) ensureStarted() error {
 	verified, err := VerifyHeadlessBundle(p.bundleDir)
 	if err != nil {
 		return err
-	}
-	if verified.NodePath == "" {
-		return errors.New("headless bundle requires bundled nodeBin")
 	}
 	cmd := exec.Command(verified.NodePath, verified.EntryPath)
 	cmd.Dir = verified.Dir
@@ -129,7 +126,7 @@ func (p *ProcessWorker) call(ctx context.Context, method string, params any, out
 		return errors.New("browser worker unavailable")
 	}
 	p.seq++
-	id := "w-" + time.Now().Format("150405") + "-" + string(rune('a'+(p.seq%26)))
+	id := "w-" + strconv.FormatInt(p.seq, 10)
 	ch := make(chan workerEnvelope, 1)
 	p.pending[id] = ch
 	line, err := json.Marshal(workerEnvelope{ID: id, Method: method, Params: rawParams})

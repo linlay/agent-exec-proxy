@@ -96,7 +96,7 @@ func TestLoadDefaultsAndStrictValidation(t *testing.T) {
 	full.Remote.Telemetry.Enabled = true
 	full.Remote.Desktop = DesktopConfig{ViewEnabled: true, ControlEnabled: true, RFBAddress: "127.0.0.1:5900", MaxSessionMinutes: 20}
 	full.Remote.FileTransfer = FileTransferConfig{UploadEnabled: true, DownloadEnabled: true, Scope: TransferScopeTransferBox, TransferBoxDir: transferBox}
-	full.Remote.SSH = SSHConfig{Enabled: true, Mode: SSHModeBoth, SSHDAddress: "127.0.0.1:2222", AllowedUsers: []string{"dev"}, MaxSessionMinutes: 30}
+	full.Remote.SSH = SSHConfig{Enabled: true, AllowedUsers: []string{"dev"}, MaxSessionMinutes: 30}
 	full.Remote.Browser = BrowserConfig{Enabled: true, HeadlessDir: headlessDir}
 	full.Remote.ComputerUse = ComputerUseConfig{Enabled: true, AllowedApps: []string{"Visual Studio Code"}}
 	writeJSON(t, cfgPath, full)
@@ -126,12 +126,13 @@ func TestLoadDefaultsAndStrictValidation(t *testing.T) {
 		func(c *Config) { c.Exec.Sandbox.Policy = "invalid" },
 		// Remote Phase 2-4 invalid policies:
 		func(c *Config) { c.Remote.Desktop.RFBAddress = "10.0.0.5:5900" },
-		func(c *Config) { c.Remote.FileTransfer.UploadEnabled = true; c.Remote.FileTransfer.Scope = TransferScopeTransferBox },
+		func(c *Config) {
+			c.Remote.FileTransfer.UploadEnabled = true
+			c.Remote.FileTransfer.Scope = TransferScopeTransferBox
+		},
 		func(c *Config) { c.Remote.FileTransfer.TransferBoxDir = c.StateDir },
 		func(c *Config) { c.Remote.SSH.Enabled = true; c.Remote.SSH.AllowedUsers = nil },
 		func(c *Config) { c.Remote.SSH.Enabled = true; c.Remote.SSH.AllowedUsers = []string{"root"} },
-		func(c *Config) { c.Remote.SSH.AllowRoot = true },
-		func(c *Config) { c.Remote.SSH.SSHDAddress = "192.168.1.10:22" },
 		func(c *Config) { c.Remote.Browser.Enabled = true },
 	}
 	for i, mutate := range badCases {

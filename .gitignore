@@ -1,14 +1,41 @@
+# Build, binary, and packaging outputs
 /build/
 /dist/
 /agent-exec-proxy
-/configs/*.json
-!/configs/*.example.json
+/agent-exec-proxy.exe
+
+# Go test and coverage artifacts
+*.test
+*.out
+coverage.out
+*.prof
+
+# Local configs, runtime state, secrets, and logs
+/proxy.json
+/configs/**/*.json
+!/configs/**/*.example.json
 /.state/
+/state/
 /identity/
 /workspace/
+/logs/
 .env
+.env.*
+!.env.example
 *.pem
 *.key
+*.pfx
+*.p12
 *.log
-*.test
+
+# IDE and editor metadata
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS generated files
 .DS_Store
+Thumbs.db
+Desktop.ini

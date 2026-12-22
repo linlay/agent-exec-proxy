@@ -55,9 +55,7 @@ const (
 	DefaultConsentTimeoutSecs         = 30
 	MaxConsentTimeoutSecs             = 120
 
-	SSHModeSSHD = "sshd"
-	SSHModePTY  = "pty"
-	SSHModeBoth = "both"
+	SSHModePTY = "pty"
 )
 
 var unixUsernamePattern = regexp.MustCompile(`^[a-z_][a-z0-9._-]{0,31}$`)
@@ -168,10 +166,7 @@ type FileTransferConfig struct {
 
 type SSHConfig struct {
 	Enabled           bool     `json:"enabled"`
-	Mode              string   `json:"mode,omitempty"`
-	SSHDAddress       string   `json:"sshdAddress,omitempty"`
 	AllowedUsers      []string `json:"allowedUsers,omitempty"`
-	AllowRoot         bool     `json:"allowRoot"`
 	MaxSessionMinutes int      `json:"maxSessionMinutes,omitempty"`
 	MaxConcurrency    int      `json:"maxConcurrency,omitempty"`
 }
@@ -179,7 +174,6 @@ type SSHConfig struct {
 type BrowserConfig struct {
 	Enabled           bool   `json:"enabled"`
 	HeadlessDir       string `json:"headlessDir,omitempty"`
-	ChromeBridge      bool   `json:"chromeBridge"`
 	MaxSessionMinutes int    `json:"maxSessionMinutes,omitempty"`
 }
 
@@ -525,18 +519,7 @@ func (c *Config) applyRemoteDefaultsAndValidate() error {
 		}
 	}
 
-	// Linux authorized SSH / PTY.
-	if c.Remote.SSH.Mode == "" {
-		c.Remote.SSH.Mode = SSHModeBoth
-	}
-	if !slices.Contains([]string{SSHModeSSHD, SSHModePTY, SSHModeBoth}, c.Remote.SSH.Mode) {
-		return errors.New("remote.ssh.mode must be sshd, pty, or both")
-	}
-	if c.Remote.SSH.SSHDAddress == "" {
-		c.Remote.SSH.SSHDAddress = "127.0.0.1:22"
-	} else if err := validateLoopbackAddress(c.Remote.SSH.SSHDAddress, "remote.ssh.sshdAddress"); err != nil {
-		return err
-	}
+	// Linux PTY.
 	if c.Remote.SSH.MaxSessionMinutes == 0 {
 		c.Remote.SSH.MaxSessionMinutes = DefaultSSHSessionMins
 	}
@@ -548,9 +531,6 @@ func (c *Config) applyRemoteDefaultsAndValidate() error {
 	}
 	if c.Remote.SSH.MaxConcurrency < 1 || c.Remote.SSH.MaxConcurrency > MaxSSHConcurrency {
 		return fmt.Errorf("remote.ssh.maxConcurrency must be between 1 and %d", MaxSSHConcurrency)
-	}
-	if c.Remote.SSH.AllowRoot {
-		return errors.New("remote.ssh.allowRoot is forbidden; only non-root whitelisted users are permitted")
 	}
 	if c.Remote.SSH.Enabled {
 		if len(c.Remote.SSH.AllowedUsers) == 0 {
@@ -575,8 +555,8 @@ func (c *Config) applyRemoteDefaultsAndValidate() error {
 			return err
 		}
 	}
-	if c.Remote.Browser.Enabled && c.Remote.Browser.HeadlessDir == "" && !c.Remote.Browser.ChromeBridge {
-		return errors.New("remote.browser.enabled requires headlessDir or chromeBridge")
+	if c.Remote.Browser.Enabled && c.Remote.Browser.HeadlessDir == "" {
+		return errors.New("remote.browser.enabled requires headlessDir")
 	}
 
 	// Phase 4: Remote Computer Use.

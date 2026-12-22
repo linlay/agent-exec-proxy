@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -161,29 +162,16 @@ func (c *Client) register(ctx context.Context, conn *websocket.Conn, subject str
 		(reg.DeviceID != "" && data.Device != reg.DeviceID) {
 		return nil, errors.New("device registration rejected or identity mismatch")
 	}
+	if data.Protocol != desired {
+		return nil, errors.New("gateway did not accept requested tool protocol")
+	}
 	if reg.DeviceID == "" {
 		reg.DeviceID = data.Device
 		if err := c.registrations.Save(c.cfg.GatewayURL, subject, reg); err != nil {
 			return nil, err
 		}
 	}
-	var negotiated, binding string
-	switch data.Protocol {
-	case RemoteProtocol:
-		if desired == RemoteProtocol {
-			negotiated = RemoteProtocol
-			binding = rand.Text()
-		}
-	case ExecProtocol:
-		if desired == RemoteProtocol || desired == ExecProtocol {
-			negotiated = ExecProtocol
-			binding = rand.Text()
-		}
-	case ReadProtocol:
-		negotiated = ReadProtocol
-		binding = rand.Text()
-	}
-	return newSession(c.cfg, subject, reg.DeviceID, binding, negotiated, c.root, c.receipts, c.runner, c.capabilities, c.remote), nil
+	return newSession(c.cfg, subject, reg.DeviceID, rand.Text(), desired, c.root, c.receipts, c.runner, c.capabilities, c.remote), nil
 }
 
 // Connect maintains one authenticated Link session until disconnected, token changes, or ctx cancels.
@@ -282,6 +270,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	}()
 
 	sem := make(chan struct{}, maxInFlightRequests)
+	var inFlightBytes atomic.Int64
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
@@ -301,8 +290,18 @@ func (c *Client) Connect(ctx context.Context) error {
 			}
 			continue
 		}
+		size := int64(len(req.Payload))
+		if inFlightBytes.Add(size) > 32<<20 {
+			inFlightBytes.Add(-size)
+			<-sem
+			if err := writeFrame(req.fail(429, "link_busy")); err != nil {
+				return err
+			}
+			continue
+		}
 		wg.Add(1)
 		go func(inbound frame) {
+			defer inFlightBytes.Add(-size)
 			defer wg.Done()
 			defer func() { <-sem }()
 			// Use parent ctx (not connCtx) so in-flight side effects finish committing receipts

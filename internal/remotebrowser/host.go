@@ -14,14 +14,16 @@ import (
 )
 
 type sessionRecord struct {
-	ownerSubject  string
-	ownerDevice   string
-	session       Session
-	activeLeaseID string
-	activeRunID   string
-	connection    Connection
-	consentEnd    func(string)
-	inFlight      sync.WaitGroup
+	ownerSubject               string
+	ownerDevice                string
+	session                    Session
+	activeLeaseID              string
+	activeRunID                string
+	connection                 Connection
+	ctx                        context.Context
+	finish                     func(string)
+	opening, closing, draining bool
+	inFlight                   sync.WaitGroup
 }
 
 // Host enforces per-Chat session isolation, single-Run lease exclusivity,
@@ -70,10 +72,6 @@ func (h *Host) Describe() DescribeResult {
 			res.HeadlessDetail = err.Error()
 		}
 	}
-	if h.cfg.ChromeBridge {
-		res.ChromeReady = true
-		res.Backends = append(res.Backends, BackendChrome)
-	}
 	return res
 }
 
@@ -84,7 +82,7 @@ func (h *Host) Open(ctx context.Context, actor Actor, req OpenRequest) (OpenResu
 	if h.worker == nil {
 		return OpenResult{}, errors.New("browser_worker_unavailable")
 	}
-	if req.Session.ID == "" || req.RunID == "" || req.LeaseID == "" || req.Session.Subject != actor.Subject {
+	if req.Session.Backend != BackendHeadless || req.Session.ID == "" || req.RunID == "" || req.LeaseID == "" || req.Session.Subject != actor.Subject {
 		return OpenResult{}, errors.New("invalid_browser_open")
 	}
 
@@ -112,7 +110,11 @@ func (h *Host) Open(ctx context.Context, actor Actor, req OpenRequest) (OpenResu
 			h.mu.Unlock()
 			return OpenResult{}, errors.New("browser_session_forbidden")
 		}
-		if existing.activeLeaseID != "" && existing.activeLeaseID != req.LeaseID {
+		if existing.opening || existing.closing || existing.draining || existing.ctx.Err() != nil {
+			h.mu.Unlock()
+			return OpenResult{}, errors.New("browser_session_busy")
+		}
+		if existing.session != req.Session || existing.activeLeaseID != "" && (existing.activeLeaseID != req.LeaseID || existing.activeRunID != req.RunID) {
 			h.mu.Unlock()
 			return OpenResult{}, errors.New("lease_occupied")
 		}
@@ -122,35 +124,45 @@ func (h *Host) Open(ctx context.Context, actor Actor, req OpenRequest) (OpenResu
 		h.mu.Unlock()
 		return OpenResult{Lease: lease}, nil
 	}
+	// Reserve the ID while doing worker I/O. Never let a late close affect a new owner.
+	rec := &sessionRecord{ownerSubject: actor.Subject, ownerDevice: actor.DeviceID, session: req.Session,
+		activeLeaseID: req.LeaseID, activeRunID: req.RunID, opening: true}
+	h.sessions[req.Session.ID] = rec
+	if h.consent != nil {
+		rec.ctx, _, rec.finish = h.consent.StartSession(ctx, authReq, grantID, nil)
+	} else {
+		var cancel context.CancelFunc
+		rec.ctx, cancel = context.WithTimeout(ctx, authReq.Duration)
+		rec.finish = func(string) { cancel() }
+	}
 	h.mu.Unlock()
 
-	conn, err := h.worker.OpenSession(ctx, req)
+	conn, err := h.worker.OpenSession(rec.ctx, req)
+	h.mu.Lock()
+	rec.opening = false
+	rec.connection = conn
+	if err == nil && conn.Protocol != ProtocolVersion {
+		err = errors.New("browser_protocol_mismatch")
+	}
+	if err == nil {
+		err = rec.ctx.Err()
+	}
 	if err != nil {
+		rec.closing = true
+		h.mu.Unlock()
+		_ = h.closeWorker(rec)
 		return OpenResult{}, err
 	}
-	if conn.Protocol != ProtocolVersion {
-		_ = h.worker.CloseSession(ctx, req.Session.ID)
-		return OpenResult{}, errors.New("browser_protocol_mismatch")
-	}
-
-	finish := func(string) {}
-	if h.consent != nil {
-		_, _, finish = h.consent.StartSession(ctx, authReq, grantID, func() {
-			_, _ = h.CloseSession(context.Background(), actor, CloseSessionRequest{SessionID: req.Session.ID})
-		})
-	}
-
-	rec := &sessionRecord{
-		ownerSubject:  actor.Subject,
-		ownerDevice:   actor.DeviceID,
-		session:       req.Session,
-		activeLeaseID: req.LeaseID,
-		activeRunID:   req.RunID,
-		connection:    conn,
-		consentEnd:    finish,
-	}
-	h.mu.Lock()
-	h.sessions[req.Session.ID] = rec
+	context.AfterFunc(rec.ctx, func() {
+		h.mu.Lock()
+		if h.sessions[rec.session.ID] != rec || rec.closing {
+			h.mu.Unlock()
+			return
+		}
+		rec.closing = true
+		h.mu.Unlock()
+		_ = h.closeWorker(rec)
+	})
 	h.mu.Unlock()
 
 	return OpenResult{
@@ -172,7 +184,7 @@ func (h *Host) Execute(ctx context.Context, actor Actor, req Request) (Result, e
 		h.mu.Unlock()
 		return Result{}, errors.New("browser_session_forbidden")
 	}
-	if rec.activeLeaseID == "" || rec.activeLeaseID != req.Lease.ID || rec.activeRunID != req.Lease.RunID {
+	if rec.opening || rec.closing || rec.draining || rec.ctx.Err() != nil || rec.activeLeaseID == "" || rec.activeLeaseID != req.Lease.ID || rec.activeRunID != req.Lease.RunID {
 		h.mu.Unlock()
 		return Result{}, errors.New("browser_lease_mismatch")
 	}
@@ -180,14 +192,17 @@ func (h *Host) Execute(ctx context.Context, actor Actor, req Request) (Result, e
 	h.mu.Unlock()
 	defer rec.inFlight.Done()
 
-	execCtx := ctx
-	var cancel context.CancelFunc
-	if req.TimeoutMS > 0 {
-		ms := min(req.TimeoutMS, int64(config.MaxExecTimeoutSeconds)*1000)
-		execCtx, cancel = context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
-		defer cancel()
+	timeout := time.Duration(config.MaxExecTimeoutSeconds) * time.Second
+	if req.TimeoutMS > 0 && req.TimeoutMS < int64(config.MaxExecTimeoutSeconds)*1000 {
+		timeout = time.Duration(req.TimeoutMS) * time.Millisecond
 	}
-
+	execCtx, cancel := context.WithTimeout(rec.ctx, timeout)
+	defer cancel()
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+	if err := execCtx.Err(); err != nil {
+		return Result{}, err
+	}
 	res, err := h.worker.Execute(execCtx, req)
 	if err != nil {
 		return Result{
@@ -201,7 +216,7 @@ func (h *Host) Execute(ctx context.Context, actor Actor, req Request) (Result, e
 		if pngErr != nil {
 			res.ScreenshotError = &Failure{Code: pngErr.Error(), Message: "screenshot rejected by size or pixel limit"}
 		} else if req.ScreenshotTicketURL != "" {
-			if pushErr := streamrelay.PostHTTP(ctx, h.gatewayURL, req.ScreenshotTicketURL, "image/png", int64(len(res.RawPNG)), bytes.NewReader(res.RawPNG), h.httpClient); pushErr != nil {
+			if pushErr := streamrelay.PostHTTP(execCtx, h.gatewayURL, req.ScreenshotTicketURL, "image/png", int64(len(res.RawPNG)), bytes.NewReader(res.RawPNG), h.httpClient); pushErr != nil {
 				res.ScreenshotError = &Failure{Code: "screenshot_upload_failed", Message: pushErr.Error()}
 			} else {
 				res.Screenshot = &ScreenshotReceipt{Width: w, Height: ht, SizeBytes: int64(len(res.RawPNG)), SHA256: sha}
@@ -215,12 +230,14 @@ func (h *Host) Execute(ctx context.Context, actor Actor, req Request) (Result, e
 }
 
 func (h *Host) Cancel(ctx context.Context, actor Actor, req CancelRequest) (CancelResult, error) {
+	h.mu.Lock()
 	rec, err := h.lookupOwned(actor, req.SessionID)
+	if err == nil && req.LeaseID != "" && rec.activeLeaseID != req.LeaseID {
+		err = errors.New("browser_lease_mismatch")
+	}
+	h.mu.Unlock()
 	if err != nil {
 		return CancelResult{}, err
-	}
-	if req.LeaseID != "" && rec.activeLeaseID != req.LeaseID {
-		return CancelResult{}, errors.New("browser_lease_mismatch")
 	}
 	ok, err := h.worker.Cancel(ctx, req)
 	return CancelResult{Cancelled: ok}, err
@@ -228,22 +245,28 @@ func (h *Host) Cancel(ctx context.Context, actor Actor, req CancelRequest) (Canc
 
 func (h *Host) EndLease(ctx context.Context, actor Actor, req EndLeaseRequest) (EndLeaseResult, error) {
 	h.mu.Lock()
-	rec, ok := h.sessions[req.SessionID]
-	if !ok {
+	rec, err := h.lookupOwned(actor, req.SessionID)
+	if err != nil {
 		h.mu.Unlock()
-		return EndLeaseResult{}, errors.New("browser_session_not_found")
+		return EndLeaseResult{}, err
 	}
-	if rec.ownerSubject != actor.Subject || rec.ownerDevice != actor.DeviceID {
+	if rec.draining {
 		h.mu.Unlock()
-		return EndLeaseResult{}, errors.New("browser_session_forbidden")
+		return EndLeaseResult{}, errors.New("browser_session_busy")
 	}
 	if rec.activeLeaseID != req.ExpectedLeaseID {
 		h.mu.Unlock()
 		return EndLeaseResult{Drained: false}, errors.New("browser_lease_mismatch")
 	}
+	rec.draining = true
 	h.mu.Unlock()
+	defer func() { h.mu.Lock(); rec.draining = false; h.mu.Unlock() }()
 
-	drained, err := h.worker.EndLease(ctx, req)
+	drainCtx, cancel := context.WithCancel(rec.ctx)
+	defer cancel()
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+	drained, err := h.worker.EndLease(drainCtx, req)
 	if err != nil || !drained {
 		// Do not release occupancy until worker confirms real drain.
 		return EndLeaseResult{Drained: false}, err
@@ -259,7 +282,7 @@ func (h *Host) EndLease(ctx context.Context, actor Actor, req EndLeaseRequest) (
 	return EndLeaseResult{Drained: true}, nil
 }
 
-func (h *Host) CloseSession(ctx context.Context, actor Actor, req CloseSessionRequest) (CloseSessionResult, error) {
+func (h *Host) CloseSession(_ context.Context, actor Actor, req CloseSessionRequest) (CloseSessionResult, error) {
 	h.mu.Lock()
 	rec, ok := h.sessions[req.SessionID]
 	if !ok {
@@ -270,24 +293,31 @@ func (h *Host) CloseSession(ctx context.Context, actor Actor, req CloseSessionRe
 		h.mu.Unlock()
 		return CloseSessionResult{}, errors.New("browser_session_forbidden")
 	}
-	delete(h.sessions, req.SessionID)
+	if rec.opening || rec.closing {
+		h.mu.Unlock()
+		return CloseSessionResult{}, errors.New("browser_session_busy")
+	}
+	rec.closing = true
 	h.mu.Unlock()
-
-	err := h.worker.CloseSession(ctx, req.SessionID)
-	if rec.consentEnd != nil {
-		rec.consentEnd("browser_session_closed")
-	}
-	if err != nil {
-		return CloseSessionResult{Closed: false}, err
-	}
-	return CloseSessionResult{Closed: true}, nil
+	err := h.closeWorker(rec)
+	return CloseSessionResult{Closed: err == nil}, err
 }
 
-func (h *Host) lookupOwned(actor Actor, sessionID string) (*sessionRecord, error) {
+func (h *Host) closeWorker(rec *sessionRecord) error {
+	rec.finish("browser_session_closed")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := h.worker.CloseSession(ctx, rec.session.ID)
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	delete(h.sessions, rec.session.ID)
+	h.mu.Unlock()
+	return err
+}
+
+// Caller holds h.mu.
+func (h *Host) lookupOwned(actor Actor, sessionID string) (*sessionRecord, error) {
 	rec, ok := h.sessions[sessionID]
-	if !ok {
+	if !ok || rec.opening || rec.closing || rec.ctx.Err() != nil {
 		return nil, errors.New("browser_session_not_found")
 	}
 	if rec.ownerSubject != actor.Subject || rec.ownerDevice != actor.DeviceID {

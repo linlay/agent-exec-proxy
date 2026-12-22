@@ -16,18 +16,17 @@ func TestSSHAuthorizationAndPlatformGuard(t *testing.T) {
 
 	mgr := NewManager("https://gateway.example.com", config.SSHConfig{
 		Enabled:      true,
-		Mode:         config.SSHModeBoth,
 		AllowedUsers: []string{"dev"},
 	}, ctrl, nil)
 
 	desc := mgr.Describe()
-	if desc.Supported != (runtime.GOOS == "linux") || desc.AllowRoot {
+	if desc.Supported != (runtime.GOOS == "linux") || desc.Mode != config.SSHModePTY {
 		t.Fatalf("unexpected describe: %+v", desc)
 	}
 
 	_, err := mgr.Open(t.Context(), Actor{Subject: "sub-1", DeviceID: "1a"}, OpenRequest{
 		TicketURL: "https://gateway.example.com/stream?ticket=1",
-		Mode:      config.SSHModeSSHD,
+		Mode:      config.SSHModePTY,
 		User:      "root",
 	})
 	if err == nil {

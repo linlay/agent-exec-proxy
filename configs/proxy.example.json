@@ -63,17 +63,13 @@
     },
     "ssh": {
       "enabled": false,
-      "mode": "both",
-      "sshdAddress": "127.0.0.1:22",
       "allowedUsers": [],
-      "allowRoot": false,
       "maxSessionMinutes": 30,
       "maxConcurrency": 2
     },
     "browser": {
       "enabled": false,
       "headlessDir": "",
-      "chromeBridge": false,
       "maxSessionMinutes": 30
     },
     "computerUse": {

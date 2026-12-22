@@ -93,6 +93,9 @@ func (s *GrantStore) saveLocked(grants []Grant) error {
 }
 
 func (s *GrantStore) Add(g Grant, ttl time.Duration) (Grant, error) {
+	if g.Kind == KindSSH && (g.User == "" || g.User == "root" || (g.Mode != "" && g.Mode != "pty")) {
+		return Grant{}, errors.New("PTY grant requires a non-root user and mode pty")
+	}
 	if !ValidKind(g.Kind) || !jsonutil.ValidDeviceID(g.DeviceID) || ttl <= 0 || ttl > 7*24*time.Hour {
 		return Grant{}, errors.New("invalid grant parameters")
 	}
@@ -188,8 +191,6 @@ func modeMatches(kind Kind, granted, requested string) bool {
 		return granted == "control" && requested == "view_only"
 	case KindTransfer:
 		return granted == "both" && (requested == "upload" || requested == "download" || requested == "list")
-	case KindSSH:
-		return granted == "both" && (requested == "sshd" || requested == "pty")
 	default:
 		return false
 	}

@@ -83,7 +83,7 @@ func put(t *testing.T, path string, data []byte) {
 	}
 }
 
-// Drive old gateway, read-only gateway, and reconnect over a real TLS socket.
+// Drive a read-only gateway and reconnect over a real TLS socket.
 func TestLinkSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -114,7 +114,7 @@ func TestLinkSession(t *testing.T) {
 	client := NewClient(cfg, root, tokens, nil, nil, ClientOptions{HTTPClient: server.Client()})
 
 	var previousID, oldBinding string
-	for turn, capAck := range []string{"", ReadProtocol, ReadProtocol} {
+	for turn := range 2 {
 		done := make(chan error, 1)
 		go func() { done <- client.Connect(ctx) }()
 		var conn *websocket.Conn
@@ -153,7 +153,7 @@ func TestLinkSession(t *testing.T) {
 			t.Fatal("unexpected registration", first, payload)
 		}
 		previousID = first.ID
-		send(first.reply(map[string]string{"deviceId": "2b", "subject": "account-subject", "fileSession": "unused", "toolProtocol": capAck}))
+		send(first.reply(map[string]string{"deviceId": "2b", "subject": "account-subject", "fileSession": "unused", "toolProtocol": ReadProtocol}))
 
 		exchange := func(op, device string, params any) frame {
 			t.Helper()
@@ -177,42 +177,36 @@ func TestLinkSession(t *testing.T) {
 		}
 
 		desc := exchange(opDescribe, "1a", struct{}{})
-		if capAck == "" {
-			if desc.Code != 403 || desc.Type != "device_tools_unavailable" {
-				t.Fatal(desc)
+		var data struct {
+			ToolProtocol, WorkspaceID, BindingID string
+			Tools                                []string
+		}
+		if json.Unmarshal(desc.Data, &data) != nil || data.ToolProtocol != ReadProtocol || data.WorkspaceID != "demo" || data.BindingID == "" || data.BindingID == oldBinding ||
+			!reflect.DeepEqual(data.Tools, []string{"file_read"}) {
+			t.Fatal("bad description", string(desc.Data))
+		}
+		call := invocation{RunID: "run-42", ToolCallID: "call-7", Tool: "file_read", WorkspaceID: "demo", BindingID: oldBinding, Arguments: json.RawMessage(`{"filePath":"@workspace/hello.txt"}`)}
+		if f := exchange(opInvoke, "1a", call); f.Type != "binding_changed" || f.Code != 409 {
+			t.Fatal("stale binding allowed", f)
+		}
+		oldBinding = data.BindingID
+		call.BindingID = data.BindingID
+		got := exchange(opInvoke, "1a", call)
+		var result struct {
+			ToolCallID, BindingID string
+			Result                struct {
+				Output   string
+				ExitCode int
 			}
-		} else {
-			var data struct {
-				ToolProtocol, WorkspaceID, BindingID string
-				Tools                                []string
+			FileSnapshot struct {
+				Path, SHA256 string
+				TotalLines   int
 			}
-			if json.Unmarshal(desc.Data, &data) != nil || data.ToolProtocol != ReadProtocol || data.WorkspaceID != "demo" || data.BindingID == "" || data.BindingID == oldBinding ||
-				!reflect.DeepEqual(data.Tools, []string{"file_read"}) {
-				t.Fatal("bad description", string(desc.Data))
-			}
-			call := invocation{RunID: "run-42", ToolCallID: "call-7", Tool: "file_read", WorkspaceID: "demo", BindingID: oldBinding, Arguments: json.RawMessage(`{"filePath":"@workspace/hello.txt"}`)}
-			if f := exchange(opInvoke, "1a", call); f.Type != "binding_changed" || f.Code != 409 {
-				t.Fatal("stale binding allowed", f)
-			}
-			oldBinding = data.BindingID
-			call.BindingID = data.BindingID
-			got := exchange(opInvoke, "1a", call)
-			var result struct {
-				ToolCallID, BindingID string
-				Result                struct {
-					Output   string
-					ExitCode int
-				}
-				FileSnapshot struct {
-					Path, SHA256 string
-					TotalLines   int
-				}
-			}
-			if got.Frame != "response" || json.Unmarshal(got.Data, &result) != nil || result.ToolCallID != "call-7" || result.BindingID != data.BindingID ||
-				result.Result.Output != "hello\n" || result.Result.ExitCode != 0 || result.FileSnapshot.Path != "@workspace/hello.txt" || result.FileSnapshot.TotalLines != 1 ||
-				result.FileSnapshot.SHA256 != "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03" {
-				t.Fatal("bad result", string(got.Data))
-			}
+		}
+		if got.Frame != "response" || json.Unmarshal(got.Data, &result) != nil || result.ToolCallID != "call-7" || result.BindingID != data.BindingID ||
+			result.Result.Output != "hello\n" || result.Result.ExitCode != 0 || result.FileSnapshot.Path != "@workspace/hello.txt" || result.FileSnapshot.TotalLines != 1 ||
+			result.FileSnapshot.SHA256 != "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03" {
+			t.Fatal("bad result", string(got.Data))
 		}
 		conn.CloseNow()
 		select {
@@ -394,7 +388,7 @@ func TestExecProtocolWriteReceiptsAndConcurrentCancel(t *testing.T) {
 	<-done
 }
 
-func TestRejectUntrustedRequestsAndReadDowngrade(t *testing.T) {
+func TestRejectUntrustedRequestsAndReadOnlyWrites(t *testing.T) {
 	cfg := sampleConfig(t)
 	cfg.Workspace.Write.Enabled = true
 	// Session negotiated only workspace-read-v1 -> must reject file_write, bash, cancel, status, and v2 remote ops!
@@ -698,8 +692,8 @@ func TestRemoteV2ProtocolEndToEnd(t *testing.T) {
 
 	// 3. Transfer upload fails before grant (403 consent_required), succeeds after grant.
 	upReq := transfer.UploadRequest{
-		TargetPath: "drop/hello.txt",
-		TicketURL:  server.URL + "/tickets/upload-1",
+		TargetPath:    "drop/hello.txt",
+		TicketURL:     server.URL + "/tickets/upload-1",
 		CreateParents: true,
 	}
 	deniedUp := rpc(opTransferUpload, upReq)
@@ -822,7 +816,7 @@ func TestRemoteV2ProtocolEndToEnd(t *testing.T) {
 	conn.CloseNow()
 	<-done
 
-	// Turn 2: Gateway downgrade to workspace-exec-v1 must forbid Phase 2-4 remote ops.
+	// Reject an acknowledgement for a different protocol.
 	done2 := make(chan error, 1)
 	go func() { done2 <- client.Connect(ctx) }()
 	conn2 := <-connections
@@ -837,18 +831,7 @@ func TestRemoteV2ProtocolEndToEnd(t *testing.T) {
 	})); err != nil {
 		t.Fatal(err)
 	}
-	if err := wsjson.Write(ctx, conn2, frame{
-		Frame: "request", Type: opDeviceStatus, ID: "down-1", Actor: &actor{"sub-1", "1a"},
-	}); err != nil {
-		t.Fatal(err)
+	if err := <-done2; err == nil {
+		t.Fatal("accepted mismatched protocol")
 	}
-	var downResp frame
-	if err := wsjson.Read(ctx, conn2, &downResp); err != nil {
-		t.Fatal(err)
-	}
-	if downResp.Frame != "error" || downResp.Code != 403 || downResp.Type != "operation_forbidden" {
-		t.Fatalf("expected 403 operation_forbidden on exec-v1 downgrade, got %+v", downResp)
-	}
-	conn2.CloseNow()
-	<-done2
 }

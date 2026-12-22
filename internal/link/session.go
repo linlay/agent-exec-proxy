@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"hash/crc32"
 	"os"
 	"slices"
 	"strings"
@@ -51,8 +52,8 @@ type session struct {
 	remote       *RemoteServices
 	execSem      chan struct{}
 
-	pathMuGuard sync.Mutex
-	pathLocks   map[string]*sync.Mutex
+	// Fixed stripes bound memory even for invalid or short-lived paths.
+	pathLocks [64]sync.Mutex
 
 	activeMu    sync.Mutex
 	activeCalls map[string]context.CancelFunc
@@ -75,7 +76,6 @@ func newSession(cfg config.Config, subject, device, binding, negotiated string, 
 		capabilities: caps,
 		remote:       remote,
 		execSem:      make(chan struct{}, conc),
-		pathLocks:    map[string]*sync.Mutex{},
 		activeCalls:  map[string]context.CancelFunc{},
 	}
 }
@@ -95,14 +95,8 @@ func (s *session) recordActivity(name, status string, startedAt time.Time) {
 }
 
 func (s *session) pathMutex(path string) *sync.Mutex {
-	s.pathMuGuard.Lock()
-	defer s.pathMuGuard.Unlock()
-	m, ok := s.pathLocks[path]
-	if !ok {
-		m = &sync.Mutex{}
-		s.pathLocks[path] = m
-	}
-	return m
+	key := strings.ToLower(strings.TrimPrefix(path, "@workspace/"))
+	return &s.pathLocks[crc32.ChecksumIEEE([]byte(key))%uint32(len(s.pathLocks))]
 }
 
 func (s *session) registerActive(keyID string, cancel context.CancelFunc) {
@@ -335,12 +329,24 @@ func (s *session) handleStatus(f frame) frame {
 }
 
 func (s *session) handleInvoke(execCtx context.Context, f frame) frame {
-	if len(f.Payload) > maxInvokePayloadBytes {
+	limit := maxInvokePayloadBytes
+	if s.allowsExec() && s.cfg.WriteEnabled() {
+		n := s.cfg.Workspace.Write.MaxFileBytes
+		if n <= 0 {
+			n = config.DefaultWriteMaxFileBytes
+		}
+		// JSON can use six bytes per input byte. Reserve space for both paths and IDs.
+		limit = 6*n + (64 << 10)
+	}
+	if len(f.Payload) > limit {
 		return f.fail(413, "request_too_large")
 	}
 	var call invocation
 	if jsonutil.StrictDecode(f.Payload, &call) != nil || !jsonutil.ValidText(call.RunID, 256) || !jsonutil.ValidText(call.ToolCallID, 256) {
 		return f.fail(400, "invalid_request")
+	}
+	if call.Tool != "file_write" && len(f.Payload) > maxInvokePayloadBytes {
+		return f.fail(413, "request_too_large")
 	}
 	if call.WorkspaceID != s.cfg.Workspace.ID || call.BindingID != s.binding {
 		return f.fail(409, "binding_changed")

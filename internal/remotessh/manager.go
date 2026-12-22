@@ -1,11 +1,9 @@
-// Package remotessh provides Linux-only authorized SSH loopback tunneling and
-// restricted non-root PTY sessions over same-origin outbound WSS ticket streams.
+// Package remotessh provides non-root Linux PTY sessions over outbound WSS.
 package remotessh
 
 import (
 	"context"
 	"errors"
-	"net"
 	"net/http"
 	"runtime"
 	"slices"
@@ -26,15 +24,13 @@ type DescribeResult struct {
 	OS                string   `json:"os"`
 	Mode              string   `json:"mode,omitempty"`
 	AllowedUsers      []string `json:"allowedUsers,omitempty"`
-	AllowRoot         bool     `json:"allowRoot"`
 	MaxSessionMinutes int      `json:"maxSessionMinutes"`
 	MaxConcurrency    int      `json:"maxConcurrency"`
-	SSHDReachable     bool     `json:"sshdReachable,omitempty"`
 }
 
 type OpenRequest struct {
 	TicketURL       string `json:"ticketUrl"`
-	Mode            string `json:"mode"` // "sshd" | "pty"
+	Mode            string `json:"mode"`
 	User            string `json:"user"`
 	Cols            uint16 `json:"cols,omitempty"`
 	Rows            uint16 `json:"rows,omitempty"`
@@ -63,12 +59,6 @@ func NewManager(gatewayURL string, cfg config.SSHConfig, ctrl *consent.Controlle
 	if cfg.MaxConcurrency <= 0 {
 		cfg.MaxConcurrency = config.DefaultSSHConcurrency
 	}
-	if cfg.Mode == "" {
-		cfg.Mode = config.SSHModeBoth
-	}
-	if cfg.SSHDAddress == "" {
-		cfg.SSHDAddress = "127.0.0.1:22"
-	}
 	return &Manager{
 		gatewayURL: gatewayURL,
 		cfg:        cfg,
@@ -83,20 +73,16 @@ func (m *Manager) Enabled() bool {
 }
 
 func (m *Manager) Describe() DescribeResult {
-	res := DescribeResult{
+	return DescribeResult{
 		Supported:         platformSupported(),
 		Enabled:           m.Enabled(),
 		OS:                runtime.GOOS,
-		Mode:              m.cfg.Mode,
+		Mode:              config.SSHModePTY,
 		AllowedUsers:      append([]string(nil), m.cfg.AllowedUsers...),
-		AllowRoot:         false,
 		MaxSessionMinutes: m.cfg.MaxSessionMinutes,
 		MaxConcurrency:    m.cfg.MaxConcurrency,
 	}
-	if platformSupported() && m.cfg.Enabled {
-		res.SSHDReachable = probeLoopbackTCP(m.cfg.SSHDAddress)
-	}
-	return res
+
 }
 
 func (m *Manager) Open(ctx context.Context, actor Actor, req OpenRequest) (OpenResult, error) {
@@ -109,15 +95,8 @@ func (m *Manager) Open(ctx context.Context, actor Actor, req OpenRequest) (OpenR
 	if req.User == "" || req.User == "root" || !slices.Contains(m.cfg.AllowedUsers, req.User) {
 		return OpenResult{}, errors.New("ssh_user_forbidden")
 	}
-	mode := req.Mode
-	if mode == "" {
-		mode = config.SSHModeSSHD
-	}
-	if mode != config.SSHModeSSHD && mode != config.SSHModePTY {
+	if req.Mode != "" && req.Mode != config.SSHModePTY {
 		return OpenResult{}, errors.New("invalid_ssh_mode")
-	}
-	if m.cfg.Mode != config.SSHModeBoth && m.cfg.Mode != mode {
-		return OpenResult{}, errors.New("ssh_mode_disabled")
 	}
 
 	mins := m.cfg.MaxSessionMinutes
@@ -130,9 +109,9 @@ func (m *Manager) Open(ctx context.Context, actor Actor, req OpenRequest) (OpenR
 		Kind:     consent.KindSSH,
 		Subject:  actor.Subject,
 		DeviceID: actor.DeviceID,
-		Mode:     mode,
+		Mode:     config.SSHModePTY,
 		User:     req.User,
-		Target:   req.User + "@" + mode,
+		Target:   req.User + "@pty",
 		Duration: dur,
 	}
 	var grantID string
@@ -163,21 +142,4 @@ func (m *Manager) Close(sessionID string) bool {
 		return false
 	}
 	return m.consent.Kick(sessionID, "remote_ssh_close")
-}
-
-func probeLoopbackTCP(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return false
-	}
-	conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
 }

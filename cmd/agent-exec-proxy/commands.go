@@ -899,12 +899,8 @@ func buildCapabilities(cfg config.Config, runner *execrunner.Runner, remote *lin
 		if !s.Supported {
 			sshDetail = "supported on Linux only (current OS: " + s.OS + ")"
 		} else if cfg.Remote.SSH.Enabled {
-			sshAvail = cfg.Remote.SSH.Mode == config.SSHModePTY || s.SSHDReachable
-			if sshAvail {
-				sshDetail = "mode=" + cfg.Remote.SSH.Mode
-			} else {
-				sshDetail = "loopback sshd unreachable"
-			}
+			sshAvail = true
+			sshDetail = "mode=" + s.Mode
 		}
 	}
 	reg.Register(capability.NewStaticProvider(capability.Health{
@@ -920,13 +916,13 @@ func buildCapabilities(cfg config.Config, runner *execrunner.Runner, remote *lin
 	brDetail := "disabled"
 	if remote != nil && remote.Browser != nil && cfg.Remote.Browser.Enabled {
 		b := remote.Browser.Describe()
-		brAvail = b.HeadlessReady || b.ChromeReady
+		brAvail = b.HeadlessReady
 		if brAvail {
 			brDetail = "protocol=1 ready"
 		} else if b.HeadlessDetail != "" {
 			brDetail = b.HeadlessDetail
 		} else {
-			brDetail = "no headless bundle or chrome bridge configured"
+			brDetail = "headless bundle unavailable"
 		}
 	}
 	reg.Register(capability.NewStaticProvider(capability.Health{
@@ -968,7 +964,7 @@ func cmdGrant(args []string) int {
 	includeExpired := fs.Bool("all", false, "include expired grants (list only)")
 	kindFlag := fs.String("kind", "", "grant kind: desktop | transfer | ssh | browser | computer")
 	deviceFlag := fs.String("device", "", "authorized controller device ID")
-	modeFlag := fs.String("mode", "", "optional mode scope (e.g. view_only, control, both, upload, download, sshd, pty, headless)")
+	modeFlag := fs.String("mode", "", "optional mode scope (e.g. view_only, control, both, upload, download, pty, headless)")
 	userFlag := fs.String("user", "", "required OS username for ssh grants")
 	appFlag := fs.String("app", "", "optional app scope for computer grants")
 	ttlFlag := fs.Duration("ttl", 4*time.Hour, "grant lifetime (e.g. 30m, 4h, 24h; max 168h)")

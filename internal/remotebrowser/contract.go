@@ -14,15 +14,14 @@ import (
 
 const (
 	ProtocolVersion     = 1
-	MaxScreenshotBytes  = 32 << 20        // 32 MiB
-	MaxScreenshotPixels = 3840 * 2160     // 8,294,400 pixels
+	MaxScreenshotBytes  = 32 << 20    // 32 MiB
+	MaxScreenshotPixels = 3840 * 2160 // 8,294,400 pixels
 )
 
 type Backend string
 
 const (
 	BackendHeadless Backend = "headless"
-	BackendChrome   Backend = "chrome"
 )
 
 type Actor struct {
@@ -59,12 +58,12 @@ type Command struct {
 }
 
 type Request struct {
-	ID                  string  `json:"requestId"`
-	Lease               Lease   `json:"lease"`
+	ID    string `json:"requestId"`
+	Lease Lease  `json:"lease"`
 	Command
-	PageGeneration      string  `json:"pageGeneration,omitempty"`
-	TimeoutMS           int64   `json:"timeoutMs"`
-	ScreenshotTicketURL string  `json:"screenshotTicketUrl,omitempty"`
+	PageGeneration      string `json:"pageGeneration,omitempty"`
+	TimeoutMS           int64  `json:"timeoutMs"`
+	ScreenshotTicketURL string `json:"screenshotTicketUrl,omitempty"`
 }
 
 type Outcome string
@@ -164,7 +163,6 @@ type DescribeResult struct {
 	Backends        []Backend `json:"backends"`
 	HeadlessReady   bool      `json:"headlessReady"`
 	HeadlessDetail  string    `json:"headlessDetail,omitempty"`
-	ChromeReady     bool      `json:"chromeReady"`
 	Operations      []string  `json:"operations"`
 }
 

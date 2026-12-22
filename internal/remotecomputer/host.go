@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,7 +78,15 @@ func (h *Host) Describe() DescribeResult {
 // HumanInterrupt implements the Human-Wins invariant: local input, remote human desktop
 // control, or a kill-switch immediately preempts any active Computer Use lease and batch.
 func (h *Host) HumanInterrupt(reason string) bool {
+	return h.interrupt(nil, reason)
+}
+
+func (h *Host) interrupt(expected *activeLease, reason string) bool {
 	h.mu.Lock()
+	if expected != nil && h.lease != expected {
+		h.mu.Unlock()
+		return false
+	}
 	l := h.lease
 	h.lease = nil
 	h.mu.Unlock()
@@ -154,7 +163,7 @@ func (h *Host) Acquire(ctx context.Context, actor Actor, req AcquireRequest) (Ac
 		var snap consent.SessionSnapshot
 		var sessCtx context.Context
 		sessCtx, snap, finish = h.consent.StartSession(ctx, authReq, grantID, func() {
-			h.HumanInterrupt("consent_kicked")
+			h.interrupt(l, "consent_kicked")
 		})
 		leaseCtx, cancel = context.WithCancel(sessCtx)
 		expiresAt = snap.ExpiresAtUnix
@@ -205,7 +214,7 @@ func (h *Host) Call(ctx context.Context, actor Actor, req CallRequest) CallResul
 	h.mu.Lock()
 	l := h.lease
 	h.mu.Unlock()
-	if l == nil || l.id != req.LeaseID || l.runID != req.RunID {
+	if l == nil || l.id != req.LeaseID || l.runID != req.RunID || l.ctx.Err() != nil {
 		return notStarted("computer_lease_mismatch", "Invalid or expired computer control lease")
 	}
 	if l.ownerSubject != actor.Subject || l.ownerDevice != actor.DeviceID {
@@ -324,7 +333,7 @@ func (h *Host) Call(ctx context.Context, actor Actor, req CallRequest) CallResul
 		}
 		for i, step := range args.Calls {
 			if err := validateStep(args.App, step); err != nil {
-				return notStarted("invalid_args", err.Error()+" at step "+string(rune('0'+(i%10))))
+				return notStarted("invalid_args", err.Error()+" at step "+strconv.Itoa(i))
 			}
 		}
 

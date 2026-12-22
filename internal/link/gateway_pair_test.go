@@ -14,6 +14,9 @@ import (
 	"github.com/linlay/agent-exec-proxy/internal/execrunner"
 	"github.com/linlay/agent-exec-proxy/internal/identity"
 	"github.com/linlay/agent-exec-proxy/internal/receipt"
+	"github.com/linlay/agent-exec-proxy/internal/consent"
+	"github.com/linlay/agent-exec-proxy/internal/transfer"
+	"github.com/linlay/agent-exec-proxy/internal/telemetry"
 )
 
 // TestExecProxyGatewayPairFixture runs under bot-gateway's TLS pair test.
@@ -58,7 +61,10 @@ func TestExecProxyGatewayPairFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := execrunner.New(cfg.Exec, cfg.Workspace.Root, cfg.StateDir, path)
-	client := NewClient(cfg, root, mgr, rcpts, runner, ClientOptions{HTTPClient: httpClient})
+	ctrl:=consent.NewController(nil,nil,consent.ControllerOptions{RequireExplicitGrant:cfg.ConsentRequired()})
+	remote:=&RemoteServices{Consent:ctrl,Telemetry:telemetry.NewCollector(cfg.Workspace.ID,cfg.Workspace.Root),
+		Transfer:transfer.NewManager(cfg.GatewayURL,cfg.Remote.FileTransfer,cfg.Workspace.Root,ctrl,httpClient)}
+	client := NewClient(cfg, root, mgr, rcpts, runner, ClientOptions{HTTPClient: httpClient,Remote:remote})
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
