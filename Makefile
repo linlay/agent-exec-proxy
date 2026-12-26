@@ -10,10 +10,14 @@ COMMIT := unknown
 BUILD_TIME := unknown
 BINARY := .\build\agent-exec-proxy.exe
 else
-VERSION := $(shell cat VERSION 2>/dev/null || echo "0.2.0-dev")
+VERSION := $(shell cat VERSION)
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 BUILD_TIME := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 BINARY := ./build/agent-exec-proxy
+endif
+
+ifndef VERSION
+$(error Missing release version in VERSION)
 endif
 
 LDFLAGS := -s -w -X github.com/linlay/agent-exec-proxy/internal/buildinfo.Version=$(VERSION) -X github.com/linlay/agent-exec-proxy/internal/buildinfo.Commit=$(COMMIT) -X github.com/linlay/agent-exec-proxy/internal/buildinfo.BuildTime=$(BUILD_TIME)

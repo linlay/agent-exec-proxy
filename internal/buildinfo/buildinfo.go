@@ -10,7 +10,7 @@ const (
 )
 
 var (
-	Version   = "0.3.0-dev"
+	Version   = "0.6.0-dev"
 	Commit    = "unknown"
 	BuildTime = "unknown"
 )
