@@ -81,7 +81,46 @@ CuteJ 的首次登录需要 macOS 图形应用。登录后，同一环境的命�
 | [cutej-dev](internal/config/env.cutej-dev.json) | CuteJ 执行控制器 | 内嵌网页登录，开发环境 | `bot-gateway-dev.cutej.cc` |
 | [cutej-prod](internal/config/env.cutej-prod.json) | CuteJ 执行控制器 | 内嵌网页登录，生产环境 | `bot-gateway.cutej.cc` |
 
-打包需要 Go、Node.js、npm 和 Apple 命令行开发工具。Mac 图形应用内置 ripgrep。
+### 在 macOS 上开发和打包
+
+环境包使用 Desktop 已有的 `jq` 和 `zip`。构建应用需要 Go、Node.js、npm 和 Apple 命令行开发工具。仓库根目录的 npm 命令自动安装前端依赖并内置 ripgrep。下面以 CuteJ 开发环境为例，两个仓库放在同一个父目录下。
+
+**第一步，生成执行控制器环境包。** 在 `zenmind-env` 根目录执行。
+
+```sh
+./package.sh exec-proxy cutej-dev
+```
+
+命令打印 ZIP 绝对路径。当前示例为 `dist/exec-proxy-cutej-dev-v0.6.3.zip`。执行控制器只读取包内的 `env/exec-proxy.json`。原有 `./package.sh cutej-dev` 生成的 Desktop 全量包不能用于执行控制器。
+
+**第二步，回到执行控制器仓库启动或打包。** 将 `ENV_ZIP` 指向上一步打印的文件。两条命令共用同一个 ZIP 和全部环境变量，只需将末尾的 `dev` 换成 `dist:mac`。
+
+```sh
+cd ../agent-exec-proxy
+SKIP_NOTARIZE=1 ENABLE_DEVTOOLS=true BRAND=cutej ENV_ZIP=../zenmind-env/dist/exec-proxy-cutej-dev-v0.6.3.zip npm run dev
+
+# 退出开发版后，构建同时支持 Apple 芯片和 Intel 的安装包
+SKIP_NOTARIZE=1 ENABLE_DEVTOOLS=true BRAND=cutej ENV_ZIP=../zenmind-env/dist/exec-proxy-cutej-dev-v0.6.3.zip npm run dist:mac
+```
+
+`ENABLE_DEVTOOLS=true` 会把开发者工具编入应用，安装后仍可从菜单栏打开。对外分发时建议设为 `false` 或省略，默认关闭。
+
+也可在 `agent-exec-proxy` 根目录直接选一条命令。每次都用最新的环境配置生成 ZIP，无需手写版本号。以下示例同样可将 `dist:mac` 换成 `dev`。
+
+```sh
+SKIP_NOTARIZE=1 BRAND=zenmind ENV_ZIP="$(../zenmind-env/package.sh exec-proxy zenmind)" npm run dist:mac
+SKIP_NOTARIZE=1 BRAND=cutej ENV_ZIP="$(../zenmind-env/package.sh exec-proxy cutej-dev)" npm run dist:mac
+SKIP_NOTARIZE=1 BRAND=cutej ENV_ZIP="$(../zenmind-env/package.sh exec-proxy cutej-prod)" npm run dist:mac
+```
+
+- `npm run dev` 编译并启动本机架构的应用。`ENABLE_DEVTOOLS=true` 时，可从菜单栏图标打开「开发者工具」。关闭窗口会保留菜单栏进程，选择「退出执行控制器」即可结束。
+- `npm run build` 只生成本机应用，放在 `build/dev/<环境名>/`。这两个命令使用独立的 `.local` 配置目录，不共用安装版的登录状态和设备授权。
+- `npm run dist:mac` 输出通用版 APP、DMG、PKG、命令行便携 ZIP 和校验文件。当前默认跳过 Apple 公证，显式设置 `SKIP_NOTARIZE=0` 会提示暂不支持。环境包使用 `zenmind-env/VERSION`，应用使用本仓库 `VERSION`。
+- `BRAND` 用于核对环境包的 `brand`，忽略大小写。指定的品牌不匹配、ZIP 不存在或 `ENV_ZIP` 为空时，构建会中止。没有指定环境时使用内置 ZenMind 配置。
+
+### 使用仓库内置配置
+
+没有相邻环境仓库时，可以使用 `ENV_NAME` 选择已提交的配置。不要同时指定 `ENV_ZIP`。原有 Make 命令仍然可用。
 
 ```sh
 make package-macos-pkg                       # 默认 zenmind
@@ -99,7 +138,7 @@ go run ./tools/packenv -desktop ../zenmind-env/env.cutej-dev -gateway https://bo
 go run ./tools/packenv -desktop ../zenmind-env/env.cutej-prod -gateway https://bot-gateway.cutej.cc -out internal/config/env.cutej-prod.json
 ```
 
-独立导入包来自 `../zenmind-env/exec-proxy/env.<环境名>.json`。更新内置配置后，同步对应的公开 JSON，在本仓库运行 `python3 ../zenmind-env/package-exec-proxy.py zenmind`（也可选 `cutej-dev` 或 `cutej-prod`）。ZIP 输出到 `../zenmind-env/dist/`。主控端的设备网关另由 Desktop 环境中的 `platform-configs/device-link.yml` 管理，联调时请确认双方连接同一网关。
+独立导入包来自 `../zenmind-env/exec-proxy/env.<环境名>.json`。更新内置配置后，同步对应的公开 JSON，在本仓库运行 `../zenmind-env/package.sh exec-proxy zenmind`（也可选 `cutej-dev` 或 `cutej-prod`）。Windows 对应命令为 `..\zenmind-env\package.ps1 exec-proxy zenmind`。ZIP 输出到 `../zenmind-env/dist/`。主控端的设备网关另由 Desktop 环境中的 `platform-configs/device-link.yml` 管理，联调时请确认双方连接同一网关。
 
 ZenMind 使用公开客户端 `zenmind-desktop`。浏览器回调使用随机回环端口，手动流程使用配置中带端口的 `redirectUri`。CuteJ 使用独立的临时 WebKit 会话，在同源回调后检查会话并换票。账号信息由同源 UserInfo 服务确认，后台续期使用独立的刷新端点。应用不读取其他浏览器的 Cookie。
 

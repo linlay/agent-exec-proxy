@@ -11,12 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/linlay/agent-exec-proxy/internal/config"
 )
 
 func main() {
 	stage := flag.String("stage", "", "write installer metadata and example profile here")
+	brand := flag.String("brand", "", "expected brand of the controller environment")
 	desktop := flag.String("desktop", "", "Desktop env.<deployment> directory")
 	brands := flag.String("brands", "../zenmind-desktop/brands", "Desktop brands directory")
 	gateway := flag.String("gateway", "", "controller device gateway for -desktop")
@@ -33,7 +35,13 @@ func main() {
 		env, err = config.LoadEnvironment(flag.Arg(0))
 	}
 	if err != nil {
+		if *stage != "" && strings.EqualFold(filepath.Ext(flag.Arg(0)), ".zip") {
+			log.Fatalf("无法读取执行控制器环境包，请使用 ./package.sh exec-proxy <环境名> 生成的 ZIP（%v）", err)
+		}
 		log.Fatal(err)
+	}
+	if *brand != "" && !strings.EqualFold(*brand, env.Brand) {
+		log.Fatalf("BRAND=%s 与环境 %q 的品牌 %q 不一致，请检查 ENV_ZIP 或 ENV_NAME", *brand, env.ID, env.Brand)
 	}
 	data, err := json.Marshal(env)
 	if err != nil || len(data) > 64<<10 {

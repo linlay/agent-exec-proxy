@@ -28,6 +28,9 @@ type Environment struct {
 
 const ControllerName = "执行控制器"
 
+// Local development builds set this at link time, independently of imported profiles.
+var localSuffix string
+
 func (env Environment) ProductName() string {
 	if env.Brand == "" {
 		return ControllerName
@@ -40,7 +43,7 @@ func (env Environment) BundleID() string {
 	if env.ID != "" && env.ID != "zenmind" {
 		id += "." + env.ID
 	}
-	return id
+	return id + localSuffix
 }
 
 //go:embed env.zenmind.json

@@ -11,9 +11,14 @@ go -C "$ROOT_DIR/desktop" run ./cmd/icon "$STAGE/ExecProxy.iconset"
 iconutil -c icns "$STAGE/ExecProxy.iconset" -o "$APP/Contents/Resources/ExecProxy.icns"
 render Info.plist "$APP/Contents/Info.plist"
 
+PANEL_LDFLAGS="$LDFLAGS"
+if [[ "$PANEL_TAGS" == production,devtools ]]; then
+  PANEL_LDFLAGS+=" -X main.enableDevTools=true"
+  echo "已为 $PRODUCT.app 启用开发者工具"
+fi
 build_panel_slice() {
   CGO_ENABLED=1 GOOS=darwin GOARCH="$1" MACOSX_DEPLOYMENT_TARGET=12.0 \
-    go -C "$ROOT_DIR/desktop" build -tags production -trimpath -ldflags "$LDFLAGS" -o "$2" .
+    go -C "$ROOT_DIR/desktop" build -tags "$PANEL_TAGS" -trimpath -ldflags "$PANEL_LDFLAGS" -o "$2" .
 }
 EXECUTABLE="$APP/Contents/MacOS/ExecProxy"
 if [[ "$ARCH" == universal ]]; then

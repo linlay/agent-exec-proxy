@@ -1,0 +1,9 @@
+{
+  "name": "agent-exec-proxy",
+  "private": true,
+  "scripts": {
+    "dev": "bash packaging/macos/build-pkg.sh dev",
+    "build": "bash packaging/macos/build-pkg.sh build",
+    "dist:mac": "bash packaging/macos/build-pkg.sh dist"
+  }
+}

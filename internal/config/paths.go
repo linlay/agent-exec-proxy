@@ -25,13 +25,17 @@ func DefaultPaths(systemScope bool) (Paths, error) {
 	if err != nil {
 		return Paths{}, err
 	}
-	if !systemScope && env.ID != "" && env.ID != "zenmind" {
-		paths.ConfigFile = filepath.Join(filepath.Dir(paths.ConfigFile)+"-"+env.ID, "proxy.json")
-		paths.StateDir = filepath.Join(filepath.Dir(paths.StateDir)+"-"+env.ID, "state")
+	suffix := localSuffix
+	if env.ID != "" && env.ID != "zenmind" {
+		suffix = "-" + env.ID + suffix
+	}
+	if !systemScope && suffix != "" {
+		paths.ConfigFile = filepath.Join(filepath.Dir(paths.ConfigFile)+suffix, "proxy.json")
+		paths.StateDir = filepath.Join(filepath.Dir(paths.StateDir)+suffix, "state")
 		if filepath.Base(paths.LogDir) == "logs" {
-			paths.LogDir = filepath.Join(filepath.Dir(paths.LogDir)+"-"+env.ID, "logs")
+			paths.LogDir = filepath.Join(filepath.Dir(paths.LogDir)+suffix, "logs")
 		} else {
-			paths.LogDir += "-" + env.ID
+			paths.LogDir += suffix
 		}
 	}
 	return paths, nil

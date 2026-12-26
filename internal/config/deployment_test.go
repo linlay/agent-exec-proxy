@@ -74,3 +74,38 @@ func TestCookieProfileBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalBuildIsolatesControllerData(t *testing.T) {
+	before, suffix := bundledOverride, localSuffix
+	t.Cleanup(func() { bundledOverride, localSuffix = before, suffix })
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	for _, name := range []string{"zenmind", "cutej-dev", "cutej-prod"} {
+		env, err := LoadEnvironment("env." + name + ".json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundledOverride = base64.RawStdEncoding.EncodeToString(data)
+		localSuffix = ""
+		id := env.BundleID()
+		installed, err := DefaultPaths(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		localSuffix = ".local"
+		local, err := DefaultPaths(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env.BundleID() != id+".local" || installed.ConfigFile == local.ConfigFile ||
+			installed.StateDir == local.StateDir || installed.LogDir == local.LogDir {
+			t.Fatalf("local %s shares an identifier or directory with the installed app", name)
+		}
+	}
+}

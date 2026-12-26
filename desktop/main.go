@@ -17,6 +17,9 @@ import (
 //go:embed all:frontend/dist
 var assets embed.FS
 
+// Set at build time together with the Wails devtools build tag.
+var enableDevTools string
+
 func launchEnabled() bool {
 	app := application.Get()
 	if app == nil || app.Autostart == nil {
@@ -92,6 +95,9 @@ func main() {
 	account := menu.Add("未登录").SetEnabled(false)
 	menu.AddSeparator()
 	menu.Add("打开控制面板").OnClick(func(*application.Context) { show() })
+	if enableDevTools == "true" {
+		menu.Add("开发者工具").OnClick(func(*application.Context) { show(); win.OpenDevTools() })
+	}
 	navigate := func(page string) func(*application.Context) {
 		return func(*application.Context) { show(); win.EmitEvent("navigate", page) }
 	}

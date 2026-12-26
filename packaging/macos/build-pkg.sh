@@ -3,7 +3,25 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 VERSION="${VERSION:-$(cat "$ROOT_DIR/VERSION")}"
-ARCH="${ARCH:-universal}"
+MODE="${1:-dist}"
+case "$MODE" in
+  dev|build) ARCH="$(go env GOHOSTARCH)" ;;
+  dist) ARCH="${ARCH:-universal}" ;;
+  *) echo "Usage: build-pkg.sh [dev|build|dist]" >&2; exit 1 ;;
+esac
+case "${SKIP_NOTARIZE-1}" in
+  1|true|yes|on) ;;
+  0|false|no|off)
+    echo "当前脚本只生成本地签名的应用，尚未集成 Apple 公证。请使用 SKIP_NOTARIZE=1。" >&2
+    exit 1 ;;
+  *) echo "SKIP_NOTARIZE 只接受布尔值。" >&2; exit 1 ;;
+esac
+PANEL_TAGS=production
+case "${ENABLE_DEVTOOLS:-false}" in
+  1|true|yes|on) PANEL_TAGS=production,devtools ;;
+  0|false|no|off) ;;
+  *) echo "ENABLE_DEVTOOLS 只接受布尔值。" >&2; exit 1 ;;
+esac
 COMMIT="${COMMIT:-$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)}"
 BUILD_TIME="${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 LDFLAGS="-s -w -X github.com/linlay/agent-exec-proxy/internal/buildinfo.Version=${VERSION} -X github.com/linlay/agent-exec-proxy/internal/buildinfo.Commit=${COMMIT} -X github.com/linlay/agent-exec-proxy/internal/buildinfo.BuildTime=${BUILD_TIME}"
@@ -16,6 +34,22 @@ render() {
   sed -e "s|__VERSION__|$VERSION|g" -e "s|__PRODUCT__|$PRODUCT|g" \
       -e "s|__BUNDLE_ID__|$BUNDLE_ID|g" -e "s|__PROFILE_SUFFIX__|$PROFILE_SUFFIX|g" "$ROOT_DIR/packaging/macos/$1" > "$2"
 }
+if [[ "$MODE" != dist ]]; then
+  # Keep development instances, credentials and workspace grants separate.
+  LOCAL_SUFFIX=".local"
+  BUNDLE_ID+="$LOCAL_SUFFIX"
+  LDFLAGS+=" -X github.com/linlay/agent-exec-proxy/internal/config.localSuffix=$LOCAL_SUFFIX"
+  source "$ROOT_DIR/packaging/macos/build-app.sh"
+  LOCAL_APP="$ROOT_DIR/build/dev/${DEPLOYMENT:-custom}/$PRODUCT.app"
+  mkdir -p "$(dirname "$LOCAL_APP")"
+  ditto "$APP" "$LOCAL_APP"
+  echo "本机应用 $LOCAL_APP"
+  if [[ "$MODE" == dev ]]; then
+    "$LOCAL_APP/Contents/MacOS/ExecProxy"
+  fi
+  exit 0
+fi
+echo "构建 macOS 安装包 · $VERSION · $ARCH · 跳过 Apple 公证"
 mkdir -p "$STAGE/resources"
 render resources/login.html "$STAGE/resources/login.html"
 mkdir -p "$STAGE/root/Library/ZenMind/ExecProxy/bin"
