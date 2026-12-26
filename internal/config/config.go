@@ -62,9 +62,11 @@ const (
 var unixUsernamePattern = regexp.MustCompile(`^[a-z_][a-z0-9._-]{0,31}$`)
 
 type Config struct {
+	Brand           string          `json:"brand,omitempty"`
 	GatewayURL      string          `json:"gatewayUrl"`
 	DeviceName      string          `json:"deviceName"`
 	ExpectedSubject string          `json:"expectedSubject,omitempty"`
+	ControllerPin   bool            `json:"controllerPin,omitempty"`
 	AllowedDevices  []string        `json:"allowedDevices"`
 	StateDir        string          `json:"stateDir"`
 	Auth            AuthConfig      `json:"auth"`
@@ -74,11 +76,16 @@ type Config struct {
 	Remote          RemoteConfig    `json:"remote,omitempty"`
 }
 
-// AuthConfig mirrors zenmind-desktop's Native OIDC contract with explicit HTTPS
-// endpoints, a public client (no clientSecret), and RFC 8628 headless device login.
+const (
+	AuthOIDC           = "oidc"
+	AuthCookieExchange = "cookie-exchange"
+)
+
+// AuthConfig is a public profile. Cookie exchange and native OIDC are disjoint.
 type AuthConfig struct {
-	Issuer             string `json:"issuer"`
-	ClientID           string `json:"clientId"`
+	AuthMode           string `json:"authMode,omitempty"`
+	Issuer             string `json:"issuer,omitempty"`
+	ClientID           string `json:"clientId,omitempty"`
 	DeviceAuthorizeURL string `json:"deviceAuthorizeUrl,omitempty"`
 	AuthorizeURL       string `json:"authorizeUrl,omitempty"`
 	TokenURL           string `json:"tokenUrl"`
@@ -88,15 +95,26 @@ type AuthConfig struct {
 	RevocationURL      string `json:"revocationUrl,omitempty"`
 	Scope              string `json:"scope,omitempty"`
 	RedirectURI        string `json:"redirectUri,omitempty"`
+	BrowserOrigin      string `json:"browserOrigin,omitempty"`
+	LoginURL           string `json:"loginUrl,omitempty"`
+	CompletionURL      string `json:"loginCompletionUrl,omitempty"`
+	SessionURL         string `json:"browserSessionUrl,omitempty"`
+	RefreshURL         string `json:"tokenRefreshUrl,omitempty"`
+	LogoutURL          string `json:"logoutUrl,omitempty"`
+	BusinessTokenPath  string `json:"businessTokenPath,omitempty"`
+	AccountIDPath      string `json:"accountIdPath,omitempty"`
+	NamePath           string `json:"namePath,omitempty"`
+	EmailPath          string `json:"emailPath,omitempty"`
 }
 
 type WorkspaceConfig struct {
-	ID     string       `json:"id"`
-	Root   string       `json:"root"`
-	Read   ReadPolicy   `json:"read,omitempty"`
-	Search SearchPolicy `json:"search,omitempty"`
-	Edit   EditPolicy   `json:"edit,omitempty"`
-	Write  WritePolicy  `json:"write,omitempty"`
+	ID      string       `json:"id"`
+	Root    string       `json:"root,omitempty"`
+	Folders []Folder     `json:"folders,omitempty"`
+	Read    ReadPolicy   `json:"read,omitempty"`
+	Search  SearchPolicy `json:"search,omitempty"`
+	Edit    EditPolicy   `json:"edit,omitempty"`
+	Write   WritePolicy  `json:"write,omitempty"`
 }
 
 type SearchPolicy struct {
@@ -199,6 +217,7 @@ type ComputerUseConfig struct {
 // LoadOptions controls strictness for serve/check vs onboarding management commands.
 type LoadOptions struct {
 	RequireAllowedDevices bool
+	AllowMissingFolders   bool
 }
 
 func Load(path string) (Config, error) {
@@ -228,6 +247,9 @@ func LoadWithOptions(path string, opts LoadOptions) (Config, error) {
 func Save(path string, cfg Config) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
+	}
+	if len(cfg.Workspace.Folders) > 0 {
+		cfg.Workspace.Root = ""
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -279,6 +301,9 @@ func (c Config) ConsentRequired() bool {
 }
 
 func (c *Config) ApplyDefaultsAndValidate(configPath string, opts LoadOptions) error {
+	if err := validateBrand(c.Brand); err != nil {
+		return err
+	}
 	if err := validateHTTPSOrigin(c.GatewayURL, "gatewayUrl"); err != nil {
 		return err
 	}
@@ -307,23 +332,9 @@ func (c *Config) ApplyDefaultsAndValidate(configPath string, opts LoadOptions) e
 	if !jsonutil.ValidWorkspaceID(c.Workspace.ID) {
 		return errors.New("invalid workspace.id")
 	}
-	for label, p := range map[string]string{
-		"workspace.root": c.Workspace.Root,
-		"stateDir":       c.StateDir,
-	} {
-		if err := validateCleanLocalAbsolutePath(p, label); err != nil {
-			return err
-		}
+	if err := validateCleanLocalAbsolutePath(c.StateDir, "stateDir"); err != nil {
+		return err
 	}
-	wsRoot, err := filepath.EvalSymlinks(c.Workspace.Root)
-	if err != nil || isFilesystemRoot(wsRoot) {
-		return errors.New("workspace.root must resolve to an existing non-root directory")
-	}
-	if info, err := os.Stat(wsRoot); err != nil || !info.IsDir() {
-		return errors.New("workspace.root must be a directory")
-	}
-	c.Workspace.Root = wsRoot
-
 	stateDir, err := filepath.EvalSymlinks(c.StateDir)
 	if err != nil || isFilesystemRoot(stateDir) {
 		return errors.New("stateDir must resolve to an existing non-root directory")
@@ -333,23 +344,43 @@ func (c *Config) ApplyDefaultsAndValidate(configPath string, opts LoadOptions) e
 	}
 	c.StateDir = stateDir
 
-	if configPath != "" {
-		absCfg, err := filepath.Abs(configPath)
-		if err != nil {
+	if c.Workspace.Folders != nil {
+		if err := c.validateFolders(configPath, opts.AllowMissingFolders); err != nil {
 			return err
 		}
-		resolvedCfg, err := filepath.EvalSymlinks(absCfg)
-		if err != nil {
-			resolvedCfg = absCfg
+		if configPath != "" && pathInside(c.StateDir, configPath) {
+			return errors.New("config file must be outside stateDir")
 		}
-		if pathInside(c.Workspace.Root, resolvedCfg) || pathInside(c.StateDir, resolvedCfg) {
-			return errors.New("config file must be outside workspace.root and stateDir")
+	} else {
+		if err := validateCleanLocalAbsolutePath(c.Workspace.Root, "workspace.root"); err != nil {
+			return err
 		}
-	}
-	if pathInside(c.Workspace.Root, c.StateDir) || pathInside(c.StateDir, c.Workspace.Root) {
-		return errors.New("workspace.root and stateDir must not contain each other")
-	}
+		wsRoot, err := filepath.EvalSymlinks(c.Workspace.Root)
+		if err != nil || isFilesystemRoot(wsRoot) {
+			return errors.New("workspace.root must resolve to an existing non-root directory")
+		}
+		if info, err := os.Stat(wsRoot); err != nil || !info.IsDir() {
+			return errors.New("workspace.root must be a directory")
+		}
+		c.Workspace.Root = wsRoot
 
+		if configPath != "" {
+			absCfg, err := filepath.Abs(configPath)
+			if err != nil {
+				return err
+			}
+			resolvedCfg, err := filepath.EvalSymlinks(absCfg)
+			if err != nil {
+				resolvedCfg = absCfg
+			}
+			if pathInside(c.Workspace.Root, resolvedCfg) || pathInside(c.StateDir, resolvedCfg) {
+				return errors.New("config file must be outside workspace.root and stateDir")
+			}
+		}
+		if pathInside(c.Workspace.Root, c.StateDir) || pathInside(c.StateDir, c.Workspace.Root) {
+			return errors.New("workspace.root and stateDir must not contain each other")
+		}
+	}
 	if err := c.applyToolDefaultsAndValidate(); err != nil {
 		return err
 	}
@@ -357,6 +388,17 @@ func (c *Config) ApplyDefaultsAndValidate(configPath string, opts LoadOptions) e
 }
 
 func (a *AuthConfig) applyDefaultsAndValidate() error {
+	if a.AuthMode == AuthCookieExchange {
+		return a.validateCookieExchange()
+	}
+	if a.AuthMode != "" && a.AuthMode != AuthOIDC {
+		return errors.New("unsupported auth.authMode")
+	}
+	a.AuthMode = AuthOIDC
+	if a.BrowserOrigin != "" || a.LoginURL != "" || a.CompletionURL != "" || a.SessionURL != "" ||
+		a.RefreshURL != "" || a.LogoutURL != "" || a.BusinessTokenPath != "" || a.AccountIDPath != "" || a.NamePath != "" || a.EmailPath != "" {
+		return errors.New("cookie exchange settings require authMode cookie-exchange")
+	}
 	if err := validateHTTPSURL(a.Issuer, "auth.issuer", false); err != nil {
 		return err
 	}
@@ -411,6 +453,37 @@ func (a *AuthConfig) applyDefaultsAndValidate() error {
 		u, err := url.Parse(a.RedirectURI)
 		if err != nil || u.Scheme != "http" || (u.Hostname() != "127.0.0.1" && u.Hostname() != "localhost") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 			return errors.New("auth.redirectUri must be a loopback HTTP callback URL")
+		}
+	}
+	return nil
+}
+
+func (a AuthConfig) validateCookieExchange() error {
+	if a.Issuer != "" || a.ClientID != "" || a.DeviceAuthorizeURL != "" || a.AuthorizeURL != "" ||
+		a.JWKSURL != "" || a.WellKnownURL != "" || a.RevocationURL != "" || a.Scope != "" || a.RedirectURI != "" {
+		return errors.New("cookie exchange cannot include OIDC settings")
+	}
+	if err := validateHTTPSOrigin(a.BrowserOrigin, "auth.browserOrigin"); err != nil {
+		return err
+	}
+	for key, endpoint := range map[string]string{
+		"loginUrl": a.LoginURL, "loginCompletionUrl": a.CompletionURL, "browserSessionUrl": a.SessionURL,
+		"tokenUrl": a.TokenURL, "tokenRefreshUrl": a.RefreshURL, "userInfoUrl": a.UserInfoURL, "logoutUrl": a.LogoutURL,
+	} {
+		if err := validateHTTPSURL(endpoint, "auth."+key, false); err != nil {
+			return err
+		}
+		u, _ := url.Parse(endpoint)
+		if "https://"+u.Host != a.BrowserOrigin || strings.ContainsAny(endpoint, `\#`) {
+			return fmt.Errorf("auth.%s must be same-origin with browserOrigin", key)
+		}
+	}
+	if a.BusinessTokenPath != "id_token" {
+		return errors.New("cookie exchange requires businessTokenPath id_token")
+	}
+	for _, key := range []string{a.AccountIDPath, a.NamePath, a.EmailPath} {
+		if !jsonutil.ValidText(key, 128) || strings.Contains(key, "..") || strings.Trim(key, ".") != key {
+			return errors.New("invalid cookie exchange userInfo path")
 		}
 	}
 	return nil

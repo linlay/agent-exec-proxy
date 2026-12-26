@@ -44,15 +44,15 @@ type ActivityItem struct {
 }
 
 type Snapshot struct {
-	CollectedAtUnix int64                   `json:"collectedAtUnix"`
-	ProxyVersion    string                  `json:"proxyVersion"`
-	ProxyUptimeSecs int64                   `json:"proxyUptimeSeconds"`
-	WorkspaceID     string                  `json:"workspaceId"`
-	BindingID       string                  `json:"bindingId,omitempty"`
-	Host            HostMetrics             `json:"host"`
-	ActiveSessions  map[consent.Kind]int    `json:"activeSessions,omitempty"`
-	RecentActivity  []ActivityItem          `json:"recentActivity,omitempty"`
-	Capabilities    []capability.Health     `json:"capabilities,omitempty"`
+	CollectedAtUnix int64                `json:"collectedAtUnix"`
+	ProxyVersion    string               `json:"proxyVersion"`
+	ProxyUptimeSecs int64                `json:"proxyUptimeSeconds"`
+	WorkspaceID     string               `json:"workspaceId"`
+	BindingID       string               `json:"bindingId,omitempty"`
+	Host            HostMetrics          `json:"host"`
+	ActiveSessions  map[consent.Kind]int `json:"activeSessions,omitempty"`
+	RecentActivity  []ActivityItem       `json:"recentActivity,omitempty"`
+	Capabilities    []capability.Health  `json:"capabilities,omitempty"`
 }
 
 type Collector struct {
@@ -90,6 +90,13 @@ func (c *Collector) RecordActivity(tool, status string, startedAt time.Time, dur
 	c.mu.Unlock()
 }
 
+// Recent returns a bounded copy without running host metric probes.
+func (c *Collector) Recent() []ActivityItem {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]ActivityItem(nil), c.recent...)
+}
+
 func (c *Collector) Snapshot(bindingID string, ctrl *consent.Controller, caps *capability.Registry) Snapshot {
 	now := time.Now()
 	hostname, _ := os.Hostname()
@@ -104,9 +111,7 @@ func (c *Collector) Snapshot(bindingID string, ctrl *consent.Controller, caps *c
 		WorkspaceDisk: readDiskMetrics(c.workspaceRoot),
 	}
 
-	c.mu.Lock()
-	recent := append([]ActivityItem(nil), c.recent...)
-	c.mu.Unlock()
+	recent := c.Recent()
 
 	snap := Snapshot{
 		CollectedAtUnix: now.Unix(),

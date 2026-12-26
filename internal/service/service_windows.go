@@ -23,7 +23,7 @@ func Install(spec Spec) error {
 		return fmt.Errorf("service %s is already installed", WindowsServiceName)
 	}
 	cfg := mgr.Config{
-		DisplayName: WindowsDisplayName,
+		DisplayName: displayName(),
 		Description: WindowsDescription,
 		StartType:   mgr.StartAutomatic,
 	}

@@ -61,8 +61,8 @@ func printUsage(w *os.File) {
 	fmt.Fprintln(w, `Usage: agent-exec-proxy <command> [flags]
 
 Commands:
-  init       Initialize proxy config and private state directory
-  login      Sign in with ZenMind Native OIDC (RFC 8628 headless device code or PKCE)
+  init       Initialize a workspace and private state (optional -env profile.json)
+  login      Sign in with the configured provider (browser by default, -manual or configured -device)
   logout     Revoke refresh token (if configured) and clear local credentials
   whoami     Display current authenticated account and token status
   devices    Manage authorized controller devices (list | allow | revoke)

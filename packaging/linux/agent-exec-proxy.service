@@ -1,5 +1,5 @@
 [Unit]
-Description=ZenMind Exec Proxy
+Description=执行控制器
 After=network-online.target
 Wants=network-online.target
 

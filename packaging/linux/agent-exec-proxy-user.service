@@ -1,5 +1,5 @@
 [Unit]
-Description=ZenMind Exec Proxy (User)
+Description=执行控制器 (User)
 After=network-online.target
 
 [Service]

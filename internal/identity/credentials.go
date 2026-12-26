@@ -24,7 +24,7 @@ var (
 	ErrTemporarilyDown      = errors.New("identity provider temporarily unavailable")
 	ErrSubjectMismatch      = errors.New("authenticated subject does not match expectedSubject")
 	ErrIdentityChanged      = errors.New("upstream identity changed during renewal")
-	ErrInvalidTokenResponse = errors.New("invalid OIDC token response")
+	ErrInvalidTokenResponse = errors.New("invalid login token response")
 )
 
 type Credentials struct {
@@ -45,6 +45,9 @@ type Credentials struct {
 // Authority uniquely identifies the OIDC issuer, public client, and token endpoint,
 // matching zenmind-desktop's nativeOidc credentialAuthority contract.
 func Authority(cfg config.AuthConfig) string {
+	if cfg.AuthMode == config.AuthCookieExchange {
+		return cfg.BrowserOrigin
+	}
 	b, _ := json.Marshal([3]string{cfg.Issuer, cfg.ClientID, cfg.TokenURL})
 	return string(b)
 }

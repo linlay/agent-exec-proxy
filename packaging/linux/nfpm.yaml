@@ -6,7 +6,7 @@ section: "utils"
 priority: "optional"
 maintainer: "ZenMind <support@zenmind.cc>"
 description: |
-  ZenMind Exec Proxy - remote execution proxy connecting a local workspace
+  执行控制器 - remote execution proxy connecting a local workspace
   over authenticated outbound Device Link without opening inbound ports.
 homepage: "https://www.zenmind.cc"
 license: "Apache-2.0"

@@ -1,0 +1,16 @@
+{
+  "name": "exec-proxy-panel",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "react": "19.2.5",
+    "react-dom": "19.2.5",
+    "lucide-react": "0.563.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.4"
+  }
+}

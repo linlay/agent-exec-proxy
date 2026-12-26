@@ -253,7 +253,7 @@ func LoginPKCE(ctx context.Context, cfg config.AuthConfig, store *CredentialStor
 				return
 			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			_, _ = w.Write([]byte("ZenMind Exec Proxy login received. You may close this tab.\n"))
+			_, _ = w.Write([]byte("执行控制器已收到登录回调，可以关闭此标签页。\n"))
 			select {
 			case done <- cbResult{code: gotCode}:
 			default:

@@ -15,7 +15,26 @@ type Paths struct {
 }
 
 func DefaultPaths(systemScope bool) (Paths, error) {
-	return defaultPathsForOS(runtime.GOOS, systemScope)
+	paths, err := defaultPathsForOS(runtime.GOOS, systemScope)
+	if err != nil {
+		return Paths{}, err
+	}
+	// Only a build-time deployment ID selects a separate profile. Display names
+	// and imported profiles must never redirect an existing installation.
+	env, err := LoadEnvironment("")
+	if err != nil {
+		return Paths{}, err
+	}
+	if !systemScope && env.ID != "" && env.ID != "zenmind" {
+		paths.ConfigFile = filepath.Join(filepath.Dir(paths.ConfigFile)+"-"+env.ID, "proxy.json")
+		paths.StateDir = filepath.Join(filepath.Dir(paths.StateDir)+"-"+env.ID, "state")
+		if filepath.Base(paths.LogDir) == "logs" {
+			paths.LogDir = filepath.Join(filepath.Dir(paths.LogDir)+"-"+env.ID, "logs")
+		} else {
+			paths.LogDir += "-" + env.ID
+		}
+	}
+	return paths, nil
 }
 
 func defaultPathsForOS(goos string, systemScope bool) (Paths, error) {

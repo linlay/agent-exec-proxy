@@ -3,8 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 VERSION="${VERSION:-$(cat "$ROOT_DIR/VERSION")}"
-ARCH="${ARCH:-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')}"
-OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist/packages}"
+ARCH="${ARCH:-universal}"
 COMMIT="${COMMIT:-$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)}"
 BUILD_TIME="${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 LDFLAGS="-s -w -X github.com/linlay/agent-exec-proxy/internal/buildinfo.Version=${VERSION} -X github.com/linlay/agent-exec-proxy/internal/buildinfo.Commit=${COMMIT} -X github.com/linlay/agent-exec-proxy/internal/buildinfo.BuildTime=${BUILD_TIME}"
@@ -12,7 +11,13 @@ LDFLAGS="-s -w -X github.com/linlay/agent-exec-proxy/internal/buildinfo.Version=
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-mkdir -p "$OUT_DIR"
+source "$ROOT_DIR/packaging/profile.sh"
+render() {
+  sed -e "s|__VERSION__|$VERSION|g" -e "s|__PRODUCT__|$PRODUCT|g" \
+      -e "s|__BUNDLE_ID__|$BUNDLE_ID|g" -e "s|__PROFILE_SUFFIX__|$PROFILE_SUFFIX|g" "$ROOT_DIR/packaging/macos/$1" > "$2"
+}
+mkdir -p "$STAGE/resources"
+render resources/login.html "$STAGE/resources/login.html"
 mkdir -p "$STAGE/root/Library/ZenMind/ExecProxy/bin"
 mkdir -p "$STAGE/root/Library/ZenMind/ExecProxy/configs"
 mkdir -p "$STAGE/scripts"
@@ -26,38 +31,59 @@ else
   CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" go -C "$ROOT_DIR" build -trimpath -ldflags "$LDFLAGS" -o "$BIN_DST" ./cmd/agent-exec-proxy
 fi
 chmod 0755 "$BIN_DST"
+# Give both slices a local ad-hoc signature. The installer itself remains
+# unsigned unless a Developer ID Installer identity is supplied below.
+codesign --force --sign - --timestamp=none "$BIN_DST"
+codesign --verify --strict --all-architectures "$BIN_DST"
 
-cp "$ROOT_DIR/configs/proxy.example.json" "$STAGE/root/Library/ZenMind/ExecProxy/configs/proxy.example.json"
-cp "$ROOT_DIR/packaging/macos/uninstall.sh" "$STAGE/root/Library/ZenMind/ExecProxy/uninstall.sh"
+cp -X "$STAGE/proxy.example.json" "$STAGE/root/Library/ZenMind/ExecProxy/configs/proxy.example.json"
+render uninstall.sh "$STAGE/root/Library/ZenMind/ExecProxy/uninstall.sh"
 chmod 0755 "$STAGE/root/Library/ZenMind/ExecProxy/uninstall.sh"
 
-cp "$ROOT_DIR/packaging/macos/postinstall" "$STAGE/scripts/postinstall"
+cp -X "$ROOT_DIR/packaging/macos/postinstall" "$STAGE/scripts/postinstall"
 chmod 0755 "$STAGE/scripts/postinstall"
 
+source "$ROOT_DIR/packaging/macos/build-app.sh"
+pkgbuild --analyze --root "$STAGE/root" "$STAGE/components.plist"
+plutil -replace 0.BundleIsRelocatable -bool false "$STAGE/components.plist"
 COMP_PKG="$STAGE/agent-exec-proxy-component.pkg"
 pkgbuild \
   --root "$STAGE/root" \
+  --component-plist "$STAGE/components.plist" \
   --scripts "$STAGE/scripts" \
   --identifier "com.zenmind.exec-proxy" \
   --version "$VERSION" \
   --install-location "/" \
   "$COMP_PKG"
 
-sed "s/__VERSION__/${VERSION}/g" "$ROOT_DIR/packaging/macos/distribution.xml.tmpl" > "$STAGE/distribution.xml"
+render distribution.xml.tmpl "$STAGE/distribution.xml"
 
-FINAL_PKG="$OUT_DIR/agent-exec-proxy-${VERSION}-darwin-${ARCH}.pkg"
+FINAL_PKG="$OUT_DIR/${PRODUCT}${PROFILE_SUFFIX}-${VERSION}-darwin-${ARCH}.pkg"
 if [[ -n "${MACOS_INSTALLER_SIGN_IDENTITY:-}" ]]; then
   productbuild \
     --distribution "$STAGE/distribution.xml" \
     --package-path "$STAGE" \
+    --resources "$STAGE/resources" \
     --sign "$MACOS_INSTALLER_SIGN_IDENTITY" \
     "$FINAL_PKG"
 else
   productbuild \
     --distribution "$STAGE/distribution.xml" \
     --package-path "$STAGE" \
+    --resources "$STAGE/resources" \
     "$FINAL_PKG"
 fi
 
-shasum -a 256 "$FINAL_PKG" > "${FINAL_PKG}.sha256"
+(cd "$OUT_DIR" && shasum -a 256 "${FINAL_PKG##*/}") > "${FINAL_PKG}.sha256"
 echo "Built macOS installer: $FINAL_PKG"
+
+if [[ "$ARCH" == "universal" ]]; then
+  ZIP_NAME="${PRODUCT}${PROFILE_SUFFIX}-${VERSION}-darwin-universal-portable.zip"
+  mkdir "$STAGE/$PRODUCT"
+  cp -X "$BIN_DST" "$STAGE/$PRODUCT/agent-exec-proxy"
+  render portable.txt "$STAGE/$PRODUCT/README.txt"
+  (cd "$STAGE" && zip -X -q "$ZIP_NAME" "$PRODUCT"/{agent-exec-proxy,README.txt})
+  mv "$STAGE/$ZIP_NAME" "$OUT_DIR/$ZIP_NAME"
+  (cd "$OUT_DIR" && shasum -a 256 "$ZIP_NAME") > "$OUT_DIR/$ZIP_NAME.sha256"
+  echo "Built macOS portable archive: $OUT_DIR/$ZIP_NAME"
+fi

@@ -20,5 +20,5 @@ func DetectDeviceName() string {
 			return host
 		}
 	}
-	return "Exec Proxy"
+	return ControllerName
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,22 +18,15 @@ import (
 	"time"
 
 	"github.com/linlay/agent-exec-proxy/internal/buildinfo"
-	"github.com/linlay/agent-exec-proxy/internal/capability"
 	"github.com/linlay/agent-exec-proxy/internal/config"
 	"github.com/linlay/agent-exec-proxy/internal/consent"
-	"github.com/linlay/agent-exec-proxy/internal/desktop"
+	"github.com/linlay/agent-exec-proxy/internal/daemon"
 	"github.com/linlay/agent-exec-proxy/internal/execrunner"
 	"github.com/linlay/agent-exec-proxy/internal/identity"
 	"github.com/linlay/agent-exec-proxy/internal/jsonutil"
 	"github.com/linlay/agent-exec-proxy/internal/link"
-	"github.com/linlay/agent-exec-proxy/internal/receipt"
-	"github.com/linlay/agent-exec-proxy/internal/remotebrowser"
-	"github.com/linlay/agent-exec-proxy/internal/remotecomputer"
-	"github.com/linlay/agent-exec-proxy/internal/remotessh"
 	"github.com/linlay/agent-exec-proxy/internal/service"
 	"github.com/linlay/agent-exec-proxy/internal/state"
-	"github.com/linlay/agent-exec-proxy/internal/telemetry"
-	"github.com/linlay/agent-exec-proxy/internal/transfer"
 	"github.com/linlay/agent-exec-proxy/internal/workspace"
 )
 
@@ -76,15 +70,17 @@ func cmdInit(args []string) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	cfgFlag := fs.String("config", "", "config file path (default: OS standard location)")
 	systemScope := fs.Bool("system", false, "use system-wide service directories")
-	gatewayURL := fs.String("gateway", "https://bot.zenmind.cc", "trusted Gateway HTTPS origin")
-	issuer := fs.String("issuer", "https://www.zenmind.cc", "OIDC issuer HTTPS URL")
-	clientID := fs.String("client-id", "zenmind-exec-proxy", "OIDC public client ID")
-	deviceAuthURL := fs.String("device-auth-url", "", "OIDC RFC 8628 device authorization URL (default: <issuer>/oauth2/device_authorization)")
-	authorizeURL := fs.String("authorize-url", "", "OIDC PKCE authorize URL (default: <issuer>/oauth2/authorize)")
-	tokenURL := fs.String("token-url", "", "OIDC token URL (default: <issuer>/oauth2/token)")
-	jwksURL := fs.String("jwks-url", "", "OIDC JWKS URL (default: <issuer>/.well-known/jwks.json)")
-	userInfoURL := fs.String("userinfo-url", "", "OIDC UserInfo URL (default: <issuer>/api/userinfo)")
-	revokeURL := fs.String("revoke-url", "", "OIDC revocation URL (default: <issuer>/oauth2/revoke)")
+	envFile := fs.String("env", "", "trusted proxy environment JSON or ZIP (default: bundled environment)")
+	gatewayURL := fs.String("gateway", "", "override the Gateway HTTPS origin")
+	issuer := fs.String("issuer", "", "custom OIDC issuer HTTPS URL")
+	clientID := fs.String("client-id", "", "OIDC public client ID")
+	deviceAuthURL := fs.String("device-auth-url", "", "OIDC RFC 8628 device authorization URL")
+	authorizeURL := fs.String("authorize-url", "", "OIDC PKCE authorize URL")
+	tokenURL := fs.String("token-url", "", "OIDC token URL")
+	jwksURL := fs.String("jwks-url", "", "OIDC JWKS URL")
+	userInfoURL := fs.String("userinfo-url", "", "OIDC UserInfo URL")
+	revokeURL := fs.String("revoke-url", "", "OIDC revocation URL")
+	authScope := fs.String("scope", "", "space-separated OIDC scopes")
 	workspaceID := fs.String("workspace-id", "default", "logical workspace ID")
 	workspaceRoot := fs.String("workspace-root", "", "existing local project directory to export")
 	stateDirFlag := fs.String("state-dir", "", "exclusive private state directory")
@@ -112,8 +108,11 @@ func cmdInit(args []string) int {
 		}
 	}
 	if !*force {
-		if _, err := os.Stat(cfgPath); err == nil {
+		if _, err := os.Lstat(cfgPath); err == nil {
 			fmt.Fprintf(os.Stderr, "config already exists at %s (pass -force to overwrite)\n", cfgPath)
+			return 1
+		} else if !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "inspect config: %v\n", err)
 			return 1
 		}
 	}
@@ -140,72 +139,49 @@ func cmdInit(args []string) int {
 			return 1
 		}
 	}
-	if err := state.EnsurePrivateDir(stateDir); err != nil {
-		fmt.Fprintf(os.Stderr, "create stateDir: %v\n", err)
+	env, err := config.LoadEnvironment(*envFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load environment: %v\n", err)
 		return 1
 	}
-	name := *deviceName
-	if name == "" {
-		name = config.DetectDeviceName()
-	}
-
-	iss := strings.TrimRight(*issuer, "/")
-	defaultIfEmpty := func(v, suffix string) string {
-		if strings.TrimSpace(v) != "" {
-			return v
+	if *issuer != "" && strings.TrimRight(*issuer, "/") != env.Auth.Issuer {
+		if *envFile != "" {
+			fmt.Fprintln(os.Stderr, "-issuer conflicts with the selected environment")
+			return 2
 		}
-		return iss + suffix
-	}
-
-	readOn := true
-	cfg := config.Config{
-		GatewayURL:     strings.TrimRight(*gatewayURL, "/"),
-		DeviceName:     name,
-		AllowedDevices: []string{},
-		StateDir:       stateDir,
-		Auth: config.AuthConfig{
+		// Preserve the standalone issuer convention without inheriting any
+		// ZenMind endpoints, scopes or client ID for a different provider.
+		iss := strings.TrimRight(*issuer, "/")
+		env.Auth = config.AuthConfig{
 			Issuer:             iss,
-			ClientID:           *clientID,
-			DeviceAuthorizeURL: defaultIfEmpty(*deviceAuthURL, "/oauth2/device_authorization"),
-			AuthorizeURL:       defaultIfEmpty(*authorizeURL, "/oauth2/authorize"),
-			TokenURL:           defaultIfEmpty(*tokenURL, "/oauth2/token"),
-			JWKSURL:            defaultIfEmpty(*jwksURL, "/.well-known/jwks.json"),
-			UserInfoURL:        defaultIfEmpty(*userInfoURL, "/api/userinfo"),
-			RevocationURL:      defaultIfEmpty(*revokeURL, "/oauth2/revoke"),
-			Scope:              config.DefaultScope,
-		},
-		Workspace: config.WorkspaceConfig{
-			ID:   *workspaceID,
-			Root: wsRoot,
-			Read: config.ReadPolicy{
-				Enabled:      &readOn,
-				MaxFileBytes: config.DefaultReadMaxFileBytes,
-				MaxPageBytes: config.DefaultReadMaxPageBytes,
-			},
-			Write: config.WritePolicy{
-				Enabled:      false,
-				MaxFileBytes: config.DefaultWriteMaxFileBytes,
-			},
-		},
-		Exec: config.ExecConfig{
-			Enabled:           false,
-			MaxTimeoutSeconds: config.DefaultExecTimeoutSeconds,
-			MaxOutputBytes:    config.DefaultExecOutputBytes,
-			MaxConcurrency:    config.DefaultExecConcurrency,
-			Sandbox:           config.SandboxConfig{Policy: config.SandboxPolicyRequired},
-		},
-		Receipts: config.ReceiptConfig{TTLHours: config.DefaultReceiptTTLHours},
+			ClientID:           "zenmind-exec-proxy",
+			DeviceAuthorizeURL: iss + "/oauth2/device_authorization",
+			AuthorizeURL:       iss + "/oauth2/authorize",
+			TokenURL:           iss + "/oauth2/token",
+			JWKSURL:            iss + "/.well-known/jwks.json",
+			UserInfoURL:        iss + "/api/userinfo",
+			RevocationURL:      iss + "/oauth2/revoke",
+		}
 	}
+	env.GatewayURL = strings.TrimRight(cmp.Or(*gatewayURL, env.GatewayURL), "/")
+	env.Auth.ClientID = cmp.Or(*clientID, env.Auth.ClientID)
+	env.Auth.DeviceAuthorizeURL = cmp.Or(*deviceAuthURL, env.Auth.DeviceAuthorizeURL)
+	env.Auth.AuthorizeURL = cmp.Or(*authorizeURL, env.Auth.AuthorizeURL)
+	env.Auth.TokenURL = cmp.Or(*tokenURL, env.Auth.TokenURL)
+	env.Auth.JWKSURL = cmp.Or(*jwksURL, env.Auth.JWKSURL)
+	env.Auth.UserInfoURL = cmp.Or(*userInfoURL, env.Auth.UserInfoURL)
+	env.Auth.RevocationURL = cmp.Or(*revokeURL, env.Auth.RevocationURL)
+	env.Auth.Scope = cmp.Or(*authScope, env.Auth.Scope)
 
-	if err := cfg.ApplyDefaultsAndValidate(cfgPath, config.LoadOptions{RequireAllowedDevices: false}); err != nil {
-		fmt.Fprintf(os.Stderr, "invalid configuration: %v\n", err)
-		return 1
-	}
-	if err := config.Save(cfgPath, cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "save config: %v\n", err)
+	cfg, err := config.InitializeProfile(cfgPath, stateDir, *deviceName, *workspaceID, wsRoot, env)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "initialize config: %v\n", err)
 		return 1
 	}
 	fmt.Printf("Initialized config: %s\n", cfgPath)
+	if cfg.Brand != "" {
+		fmt.Printf("  Brand: %s\n", cfg.Brand)
+	}
 	fmt.Printf("  Device Name: %s\n", cfg.DeviceName)
 	fmt.Printf("  State Dir:   %s\n", cfg.StateDir)
 	fmt.Printf("  Workspace:   %s (%s, read-only by default)\n", cfg.Workspace.ID, cfg.Workspace.Root)
@@ -231,6 +207,10 @@ func cmdLogin(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "login does not accept positional arguments")
+		return 2
+	}
 	if (*useDevice && *useBrowser) || (*useDevice && *useManual) || (*useBrowser && *useManual) {
 		fmt.Fprintln(os.Stderr, "specify at most one of -device, -browser, or -manual")
 		return 2
@@ -241,9 +221,18 @@ func cmdLogin(args []string) int {
 		fmt.Fprintf(os.Stderr, "resolve config path: %v\n", err)
 		return 1
 	}
-	cfg, err := config.LoadForManagement(cfgPath)
+	userDefault := *cfgFlag == "" && !*systemScope
+	cfg, err := config.LoadLoginConfig(cfgPath, userDefault && !*useDevice)
+	if *useDevice && userDefault && errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintln(os.Stderr, "The default environment uses browser login. Run agent-exec-proxy login or login -manual.")
+		return 1
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		return 1
+	}
+	if cfg.Auth.AuthMode == config.AuthCookieExchange {
+		fmt.Fprintln(os.Stderr, "此环境使用内嵌网页登录，请在执行控制器的桌面窗口登录。")
 		return 1
 	}
 	store := identity.NewCredentialStore(cfg.StateDir)
@@ -289,6 +278,7 @@ func cmdLogin(args []string) int {
 			OnAuthorizeURL: func(raw string) {
 				fmt.Println("Open the following URL in any browser to sign in:")
 				fmt.Printf("  %s\n\n", raw)
+				fmt.Println("The loopback page may not load. Copy its complete URL from the address bar.")
 				fmt.Print("Paste the final callback URL (or authorization code) and press Enter: ")
 			},
 		})
@@ -297,7 +287,7 @@ func cmdLogin(args []string) int {
 			ExpectedSubject: cfg.ExpectedSubject,
 			OpenBrowser:     true,
 			OnAuthorizeURL: func(raw string) {
-				fmt.Println("Opening system browser for ZenMind sign-in. If it does not open, visit:")
+				fmt.Printf("Opening system browser for %s sign-in. If it does not open, visit:\n", cmp.Or(cfg.Brand, config.ControllerName))
 				fmt.Printf("  %s\n", raw)
 			},
 		})
@@ -497,7 +487,7 @@ func cmdDevices(args []string) int {
 	}
 }
 
-const execWarning = "Remote shell commands can read and modify the entire workspace. Without an enforced sandbox they have the service account's file and network access."
+const execWarning = daemon.ExecWarning
 
 func cmdCheck(args []string) int {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
@@ -522,7 +512,7 @@ func cmdCheck(args []string) int {
 		return 1
 	}
 	_ = root.Close()
-	if cfg.SearchEnabled() && workspace.NewSearcher(cfg.Workspace.Search, cfg.Workspace.Root) == nil {
+	if cfg.SearchEnabled() && workspace.NewWorkspaceSearcher(cfg.Workspace) == nil {
 		fmt.Fprintln(os.Stderr, "workspace.search is enabled but no compatible rg is available outside this workspace. Set workspace.search.ripgrepPath or disable search.")
 		return 1
 	}
@@ -573,8 +563,8 @@ func cmdDoctor(args []string) int {
 	}
 
 	runner := execrunner.New(cfg.Exec, cfg.Workspace.Root, cfg.StateDir, cfgPath)
-	remoteSvc := buildRemoteServices(cfg)
-	caps := buildCapabilities(cfg, runner, remoteSvc)
+	remoteSvc := daemon.RemoteServices(cfg)
+	caps := daemon.Capabilities(cfg, runner, remoteSvc)
 	mgr := identity.NewManager(cfg.Auth, identity.NewCredentialStore(cfg.StateDir), identity.ManagerOptions{
 		ExpectedSubject: cfg.ExpectedSubject,
 	})
@@ -582,6 +572,7 @@ func cmdDoctor(args []string) int {
 	activeGrants, _ := remoteSvc.Consent.Grants().List(false)
 
 	report["configValid"] = true
+	report["brand"] = cfg.Brand
 	report["allowedDevicesCount"] = len(cfg.AllowedDevices)
 	report["activeGrantsCount"] = len(activeGrants)
 	report["identity"] = mgr.Snapshot()
@@ -604,6 +595,9 @@ func cmdDoctor(args []string) int {
 	}
 	snap := mgr.Snapshot()
 	facts := runner.Facts()
+	if cfg.Brand != "" {
+		fmt.Printf("Brand:    %s\n", cfg.Brand)
+	}
 	fmt.Printf("Config:   OK (%s)\n", cfgPath)
 	fmt.Printf("Identity: %s (subject=%s)\n", snap.Status, snap.Subject)
 	fmt.Printf("Workspace %s read=%t search=%t write=%t edit=%t exec=%t\n", cfg.Workspace.ID, cfg.ReadEnabled(), cfg.SearchEnabled(), cfg.WriteEnabled(), cfg.EditEnabled(), cfg.ExecEnabled())
@@ -756,69 +750,7 @@ func cmdServe(args []string) int {
 	}
 
 	runServe := func(ctx context.Context) error {
-		cfg, err := config.Load(cfgPath)
-		if err != nil {
-			return err
-		}
-		lock, err := state.AcquireLock(cfg.StateDir)
-		if err != nil {
-			return err
-		}
-		defer lock.Close()
-
-		root, err := os.OpenRoot(cfg.Workspace.Root)
-		if err != nil {
-			return err
-		}
-		defer root.Close()
-
-		store := identity.NewCredentialStore(cfg.StateDir)
-		authMgr := identity.NewManager(cfg.Auth, store, identity.ManagerOptions{
-			ExpectedSubject: cfg.ExpectedSubject,
-			Logger:          logger,
-		})
-		if err := authMgr.Restore(ctx); err != nil {
-			if errors.Is(err, identity.ErrNoCredentials) || errors.Is(err, identity.ErrSessionRevoked) {
-				return fmt.Errorf("not signed in; run `agent-exec-proxy login -config %s` first", cfgPath)
-			}
-			logger.Warn("initial credential restore failed; waiting for background recovery", "error", err.Error())
-		}
-		go authMgr.RunMaintenance(ctx)
-
-		rcpts, err := receipt.NewFileStore(cfg.StateDir, time.Duration(cfg.Receipts.TTLHours)*time.Hour, nil)
-		if err != nil {
-			return err
-		}
-		go rcpts.RunMaintenance(ctx)
-		runner := execrunner.New(cfg.Exec, cfg.Workspace.Root, cfg.StateDir, cfgPath)
-		remoteSvc := buildRemoteServices(cfg)
-		if stopIPC, ipcErr := consent.StartControlServer(ctx, cfg.StateDir, remoteSvc.Consent); ipcErr != nil {
-			logger.Warn("local control IPC unavailable", "error", ipcErr.Error())
-		} else {
-			defer stopIPC()
-		}
-		caps := buildCapabilities(cfg, runner, remoteSvc)
-
-		client := link.NewClient(cfg, root, authMgr, rcpts, runner, link.ClientOptions{
-			Logger:       logger,
-			Capabilities: caps,
-			Remote:       remoteSvc,
-		})
-		if cfg.ExecEnabled() {
-			logger.Warn(execWarning, "enforced", runner.Facts().Sandbox.Enforced)
-		}
-		logger.Info("agent-exec-proxy starting",
-			"version", buildinfo.Version,
-			"workspaceId", cfg.Workspace.ID,
-			"readEnabled", cfg.ReadEnabled(),
-			"searchEnabled", cfg.SearchEnabled(),
-			"editEnabled", cfg.EditEnabled(),
-			"writeEnabled", cfg.WriteEnabled(),
-			"execEnabled", cfg.ExecEnabled(),
-			"remoteEnabled", cfg.WantsRemoteProtocol(),
-		)
-		client.Run(ctx)
-		return nil
+		return daemon.Run(ctx, cfgPath, logger, nil)
 	}
 
 	handled, svcErr := service.RunIfWindowsService(runServe)
@@ -837,172 +769,6 @@ func cmdServe(args []string) int {
 		return 1
 	}
 	return 0
-}
-
-func buildRemoteServices(cfg config.Config) *link.RemoteServices {
-	grants := consent.NewGrantStore(cfg.StateDir, nil)
-	audit := consent.NewAuditLogger(cfg.StateDir, nil)
-	timeoutSecs := cfg.Remote.Consent.TimeoutSeconds
-	if timeoutSecs <= 0 {
-		timeoutSecs = config.DefaultConsentTimeoutSecs
-	}
-	ctrl := consent.NewController(grants, audit, consent.ControllerOptions{
-		RequireExplicitGrant: cfg.ConsentRequired(),
-		PromptTimeout:        time.Duration(timeoutSecs) * time.Second,
-	})
-	tel := telemetry.NewCollector(cfg.Workspace.ID, cfg.Workspace.Root)
-	xfer := transfer.NewManager(cfg.GatewayURL, cfg.Remote.FileTransfer, cfg.Workspace.Root, ctrl, nil)
-	comp := remotecomputer.NewHost(cfg.GatewayURL, cfg.Remote.ComputerUse, ctrl, nil, nil)
-	desk := desktop.NewManager(cfg.GatewayURL, cfg.Remote.Desktop, ctrl, nil, func(reason string) {
-		comp.HumanInterrupt(reason)
-	})
-	sshMgr := remotessh.NewManager(cfg.GatewayURL, cfg.Remote.SSH, ctrl, nil)
-	br := remotebrowser.NewHost(cfg.GatewayURL, cfg.Remote.Browser, ctrl, nil, nil)
-	return &link.RemoteServices{
-		Consent:   ctrl,
-		Telemetry: tel,
-		Transfer:  xfer,
-		Desktop:   desk,
-		SSH:       sshMgr,
-		Browser:   br,
-		Computer:  comp,
-	}
-}
-
-func buildCapabilities(cfg config.Config, runner *execrunner.Runner, remote *link.RemoteServices) *capability.Registry {
-	reg := capability.NewRegistry()
-	reg.Register(capability.NewStaticProvider(capability.Health{
-		Name:      "workspace.read",
-		Phase:     1,
-		Enabled:   cfg.ReadEnabled(),
-		Available: cfg.ReadEnabled(),
-	}))
-	reg.Register(capability.NewStaticProvider(capability.Health{
-		Name:      "workspace.write",
-		Phase:     1,
-		Enabled:   cfg.WriteEnabled(),
-		Available: cfg.WriteEnabled(),
-	}))
-	reg.Register(capability.NewStaticProvider(capability.Health{
-		Name: "workspace.edit", Phase: 1, Enabled: cfg.EditEnabled(), Available: cfg.EditEnabled(),
-	}))
-	search := capability.Health{Name: "workspace.search", Phase: 1, Enabled: cfg.SearchEnabled(), Available: workspace.NewSearcher(cfg.Workspace.Search, cfg.Workspace.Root) != nil}
-	if search.Enabled && !search.Available {
-		search.Detail = "ripgrep_unavailable"
-	}
-	reg.Register(capability.NewStaticProvider(search))
-	execOK, execReason := runner.Available()
-	if execOK && !runner.RemoteAvailable() {
-		execOK, execReason = false, "isolated_shell_unavailable"
-	}
-	reg.Register(capability.NewStaticProvider(capability.Health{
-		Name:      "exec.shell",
-		Phase:     1,
-		Enabled:   cfg.ExecEnabled(),
-		Available: execOK,
-		Detail:    execReason,
-	}))
-
-	// Phase 2: Telemetry, Desktop, File Transfer, Linux SSH.
-	reg.Register(capability.NewStaticProvider(capability.Health{
-		Name:      "remote.telemetry",
-		Phase:     2,
-		Enabled:   cfg.Remote.Telemetry.Enabled,
-		Available: cfg.Remote.Telemetry.Enabled,
-	}))
-
-	deskAvail := false
-	deskDetail := "disabled"
-	if remote != nil && remote.Desktop != nil {
-		d := remote.Desktop.Describe()
-		if cfg.DesktopEnabled() {
-			deskAvail = d.Platform.RFBReachable
-			if deskAvail {
-				deskDetail = "rfb-loopback ready (" + d.Platform.DisplaySession + ")"
-			} else if d.Platform.PermissionHint != "" {
-				deskDetail = d.Platform.PermissionHint
-			} else {
-				deskDetail = "rfbAddress unreachable or unconfigured"
-			}
-		}
-	}
-	reg.Register(capability.NewStaticProvider(capability.Health{
-		Name:      "remote.desktop",
-		Phase:     2,
-		Enabled:   cfg.DesktopEnabled(),
-		Available: deskAvail,
-		Detail:    deskDetail,
-	}))
-
-	xferDetail := "disabled"
-	if cfg.TransferEnabled() {
-		xferDetail = "scope=" + cfg.Remote.FileTransfer.Scope
-	}
-	reg.Register(capability.NewStaticProvider(capability.Health{
-		Name:      "remote.fileTransfer",
-		Phase:     2,
-		Enabled:   cfg.TransferEnabled(),
-		Available: cfg.TransferEnabled(),
-		Detail:    xferDetail,
-	}))
-
-	sshAvail := false
-	sshDetail := "disabled"
-	if remote != nil && remote.SSH != nil {
-		s := remote.SSH.Describe()
-		if !s.Supported {
-			sshDetail = "supported on Linux only (current OS: " + s.OS + ")"
-		} else if cfg.Remote.SSH.Enabled {
-			sshAvail = true
-			sshDetail = "mode=" + s.Mode
-		}
-	}
-	reg.Register(capability.NewStaticProvider(capability.Health{
-		Name:      "remote.ssh",
-		Phase:     2,
-		Enabled:   cfg.Remote.SSH.Enabled,
-		Available: sshAvail,
-		Detail:    sshDetail,
-	}))
-
-	// Phase 3: Remote Browser Use.
-	brAvail := false
-	brDetail := "disabled"
-	if remote != nil && remote.Browser != nil && cfg.Remote.Browser.Enabled {
-		b := remote.Browser.Describe()
-		brAvail = b.HeadlessReady
-		if brAvail {
-			brDetail = "protocol=1 ready"
-		} else if b.HeadlessDetail != "" {
-			brDetail = b.HeadlessDetail
-		} else {
-			brDetail = "headless bundle unavailable"
-		}
-	}
-	reg.Register(capability.NewStaticProvider(capability.Health{
-		Name:      "remote.browser",
-		Phase:     3,
-		Enabled:   cfg.Remote.Browser.Enabled,
-		Available: brAvail,
-		Detail:    brDetail,
-	}))
-
-	// Phase 4: Remote Computer Use.
-	compAvail := false
-	compDetail := "disabled"
-	if remote != nil && remote.Computer != nil && cfg.Remote.ComputerUse.Enabled {
-		c := remote.Computer.Describe()
-		compAvail = c.Driver.DriverAttached
-		compDetail = c.Driver.Detail
-	}
-	reg.Register(capability.NewStaticProvider(capability.Health{
-		Name:      "remote.computerUse",
-		Phase:     4,
-		Enabled:   cfg.Remote.ComputerUse.Enabled,
-		Available: compAvail,
-		Detail:    compDetail,
-	}))
-	return reg
 }
 
 func cmdGrant(args []string) int {

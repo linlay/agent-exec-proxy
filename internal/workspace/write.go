@@ -75,6 +75,7 @@ type Mutation struct {
 	ReadRanges    []LineRange
 	PreviewDigest string
 	Scope         string
+	Mount         string
 }
 
 func (a WriteArgs) Mutation() Mutation {
@@ -136,6 +137,12 @@ func (m Mutation) prepare(root *os.Root, cfg config.WorkspaceConfig, preview boo
 		c.limit = config.DefaultWriteMaxFileBytes
 	}
 	c.preview.Path = "@workspace/" + filepath.ToSlash(name)
+	if m.Mount != "" {
+		c.preview.Path = "@workspace/" + m.Mount + "/" + filepath.ToSlash(name)
+		if matchesDenyGlobs(m.Mount+"/"+filepath.ToSlash(name), cfg.Write.DenyGlobs) {
+			return nil, "path_forbidden"
+		}
+	}
 	for _, s := range []string{m.Content, m.NewString, m.OldString} {
 		if !utf8.ValidString(s) || strings.IndexByte(s, 0) >= 0 {
 			return nil, "unsupported_content"

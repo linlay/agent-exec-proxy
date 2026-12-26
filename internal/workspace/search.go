@@ -63,7 +63,19 @@ type Searcher struct {
 
 // Resolve once, outside the exported tree. Never run a workspace-supplied
 // program, shell, user config, preprocessor or compression helper.
-func NewSearcher(policy config.SearchPolicy, root string) *Searcher {
+func NewWorkspaceSearcher(cfg config.WorkspaceConfig) *Searcher {
+	policy := cfg.Search
+	if !policy.Enabled {
+		return nil
+	}
+	if policy.RipgrepPath == "" {
+		if exe, err := os.Executable(); err == nil && filepath.Base(exe) == "ExecProxy" && filepath.Base(filepath.Dir(exe)) == "MacOS" {
+			policy.RipgrepPath = filepath.Join(filepath.Dir(exe), "rg")
+		}
+	}
+	return NewSearcher(policy, cfg.Root, cfg.Folders...)
+}
+func NewSearcher(policy config.SearchPolicy, root string, folders ...config.Folder) *Searcher {
 	if !policy.Enabled || root == "" {
 		return nil
 	}
@@ -78,17 +90,19 @@ func NewSearcher(policy config.SearchPolicy, root string) *Searcher {
 	if err != nil {
 		return nil
 	}
-	base, err := os.Stat(root)
-	if err != nil {
-		return nil
-	}
-	for dir := filepath.Dir(bin); ; dir = filepath.Dir(dir) {
-		d, err := os.Stat(dir)
-		if err != nil || os.SameFile(base, d) {
+	for _, entry := range append([]config.Folder{{Root: root}}, folders...) {
+		base, err := os.Stat(entry.Root)
+		if err != nil {
 			return nil
 		}
-		if dir == filepath.Dir(dir) {
-			break
+		for dir := filepath.Dir(bin); ; dir = filepath.Dir(dir) {
+			d, err := os.Stat(dir)
+			if err != nil || os.SameFile(base, d) {
+				return nil
+			}
+			if dir == filepath.Dir(dir) {
+				break
+			}
 		}
 	}
 	info, err := os.Stat(bin)

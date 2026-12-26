@@ -9,15 +9,24 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/linlay/agent-exec-proxy/internal/config"
 )
 
 const (
 	DarwinLabel        = "com.zenmind.exec-proxy"
 	LinuxUnitName      = "agent-exec-proxy.service"
 	WindowsServiceName = "ZenMindExecProxy"
-	WindowsDisplayName = "ZenMind Exec Proxy"
-	WindowsDescription = "ZenMind remote execution proxy connecting a local workspace over outbound Device Link."
+	WindowsDescription = "通过设备网关连接已授权的工作区。"
 )
+
+func displayName() string {
+	env, err := config.LoadEnvironment("")
+	if err != nil {
+		return config.ControllerName
+	}
+	return env.ProductName()
+}
 
 type Spec struct {
 	BinaryPath  string
@@ -94,7 +103,7 @@ func RenderSystemdUnit(spec Spec) (string, error) {
 	}
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
-	b.WriteString("Description=ZenMind Exec Proxy\n")
+	fmt.Fprintf(&b, "Description=%s\n", strings.ReplaceAll(displayName(), "%", "%%"))
 	fmt.Fprintf(&b, "After=%s\n", after)
 	if spec.SystemScope {
 		b.WriteString("Wants=network-online.target\n")

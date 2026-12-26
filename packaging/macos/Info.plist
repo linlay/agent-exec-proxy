@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>__PRODUCT__</string>
+  <key>CFBundleDisplayName</key><string>__PRODUCT__</string>
+  <key>CFBundleIdentifier</key><string>__BUNDLE_ID__</string>
+  <key>CFBundleExecutable</key><string>ExecProxy</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>ExecProxy.icns</string>
+  <key>CFBundleShortVersionString</key><string>__VERSION__</string>
+  <key>CFBundleVersion</key><string>__VERSION__</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSDesktopFolderUsageDescription</key><string>访问你选择的桌面工作区。</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>访问你选择的文稿工作区。</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>读取你选择的环境包或下载目录中的工作区。</string>
+</dict>
+</plist>

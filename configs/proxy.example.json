@@ -1,18 +1,19 @@
 {
-  "gatewayUrl": "https://gateway.example.com",
+  "brand": "ZenMind",
+  "gatewayUrl": "https://bot-gateway.zenmind.cc",
   "deviceName": "dev-machine-b",
   "allowedDevices": [],
   "stateDir": "/var/lib/agent-exec-proxy",
   "auth": {
     "issuer": "https://www.zenmind.cc",
-    "clientId": "zenmind-exec-proxy",
-    "deviceAuthorizeUrl": "https://www.zenmind.cc/oauth2/device_authorization",
+    "clientId": "zenmind-desktop",
     "authorizeUrl": "https://www.zenmind.cc/oauth2/authorize",
     "tokenUrl": "https://www.zenmind.cc/oauth2/token",
-    "jwksUrl": "https://www.zenmind.cc/.well-known/jwks.json",
+    "jwksUrl": "https://www.zenmind.cc/oauth2/jwks",
     "userInfoUrl": "https://www.zenmind.cc/api/userinfo",
     "revocationUrl": "https://www.zenmind.cc/oauth2/revoke",
-    "scope": "openid email profile offline_access"
+    "scope": "openid email profile",
+    "redirectUri": "http://127.0.0.1:39000/api/auth/oidc/callback"
   },
   "workspace": {
     "id": "demo",

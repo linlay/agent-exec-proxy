@@ -2,6 +2,9 @@ package link
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/linlay/agent-exec-proxy/internal/jsonutil"
@@ -28,7 +31,15 @@ func (s *session) preview(ctx context.Context, f frame, call invocation) frame {
 	if ctx.Err() != nil {
 		return f.fail(408, "target_timeout")
 	}
-	p, code := m.Preview(s.root, s.cfg.Workspace)
+	root := s.root
+	if len(s.cfg.Workspace.Folders) > 0 {
+		var ok bool
+		root, ok = s.remote.Folders.RouteMutation(&m)
+		if !ok {
+			return s.toolFailure(f, call, "path_forbidden")
+		}
+	}
+	p, code := m.Preview(root, s.cfg.Workspace)
 	if code != "" {
 		return s.toolFailure(f, call, code)
 	}
@@ -65,11 +76,19 @@ func (s *session) invokeMutation(ctx context.Context, f frame, call invocation) 
 		return f.fail(400, "invalid_arguments")
 	}
 	m.Scope = s.previewScope(f, call)
+	root := s.root
+	if len(s.cfg.Workspace.Folders) > 0 {
+		var ok bool
+		root, ok = s.remote.Folders.RouteMutation(&m)
+		if !ok {
+			return s.toolFailure(f, call, "path_forbidden")
+		}
+	}
 	started := time.Now()
 	return s.invokeWithReceipt(ctx, f, call, func(callCtx context.Context) (receipt.Status, any, string) {
 		mu := s.pathMutex(m.FilePath)
 		mu.Lock()
-		res := m.Commit(callCtx, s.root, s.cfg.Workspace)
+		res := m.Commit(callCtx, root, s.cfg.Workspace)
 		mu.Unlock()
 		payload := struct {
 			ToolCallID string `json:"toolCallId"`
@@ -105,11 +124,25 @@ func (s *session) invokeSearch(ctx context.Context, f frame, call invocation) fr
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	started := time.Now()
-	res := s.search.Search(ctx, s.root, call.Tool, a)
+	var res workspace.SearchResult
+	if len(s.cfg.Workspace.Folders) > 0 {
+		res = s.remote.Folders.Search(ctx, s.search, call.Tool, a)
+	} else {
+		res = s.search.Search(ctx, s.root, call.Tool, a)
+	}
 	status := "ok"
 	if res.ExitCode != 0 {
 		status = "error"
 	}
 	s.recordActivity(call.Tool, status, started)
 	return f.reply(map[string]any{"toolCallId": call.ToolCallID, "bindingId": s.binding, "result": res})
+}
+
+// An old receipt must not disclose data from a removed folder.
+func (s *session) receiptWorkspace() string {
+	if len(s.cfg.Workspace.Folders) == 0 {
+		return s.cfg.Workspace.ID
+	}
+	data, _ := json.Marshal(s.cfg.Workspace.Folders)
+	return fmt.Sprintf("%s/%x", s.cfg.Workspace.ID, sha256.Sum256(data))
 }

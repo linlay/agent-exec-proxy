@@ -53,6 +53,9 @@ type tokenResponse struct {
 }
 
 func parseTokenResponse(ctx context.Context, client *http.Client, cfg config.AuthConfig, body []byte, previous *Credentials, expectedNonce string, now time.Time) (Credentials, error) {
+	if cfg.AuthMode == config.AuthCookieExchange {
+		return parseExchangeResponse(cfg, body, previous, now)
+	}
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil || raw == nil {
 		return Credentials{}, ErrInvalidTokenResponse
@@ -150,6 +153,12 @@ func fetchUserInfo(ctx context.Context, client *http.Client, cfg config.AuthConf
 	if err != nil {
 		return userInfo{}, ErrTemporarilyDown
 	}
+	if cfg.AuthMode == config.AuthCookieExchange {
+		if status != http.StatusOK {
+			return userInfo{}, ErrTemporarilyDown
+		}
+		return exchangeUserInfo(body, cfg)
+	}
 	if status == http.StatusUnauthorized {
 		return userInfo{}, ErrSessionRevoked
 	}
@@ -193,9 +202,14 @@ func refreshTokens(ctx context.Context, client *http.Client, store *CredentialSt
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {previous.RefreshToken},
-		"client_id":     {cfg.ClientID},
 	}
-	body, status, err := doFormPost(ctx, client, cfg.TokenURL, form)
+	endpoint := cfg.TokenURL
+	if cfg.AuthMode == config.AuthCookieExchange {
+		endpoint = cfg.RefreshURL
+	} else {
+		form.Set("client_id", cfg.ClientID)
+	}
+	body, status, err := doFormPost(ctx, client, endpoint, form)
 	if err != nil {
 		return Credentials{}, ErrTemporarilyDown
 	}
@@ -208,6 +222,9 @@ func refreshTokens(ctx context.Context, client *http.Client, store *CredentialSt
 	}
 	if expectedSubject != "" && next.Subject != expectedSubject {
 		return Credentials{}, ErrSubjectMismatch
+	}
+	if cfg.AuthMode == config.AuthCookieExchange {
+		return refreshExchange(ctx, client, store, cfg, previous, next)
 	}
 	// Persist a rotated refresh token before UserInfo verification so a transient
 	// UserInfo failure cannot strand the single-use refresh token.

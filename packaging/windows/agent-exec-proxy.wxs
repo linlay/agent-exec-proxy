@@ -1,11 +1,12 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="ZenMind Exec Proxy"
+  <Package Name="$(var.ProductName)"
+           Codepage="936" Language="2052"
            Manufacturer="ZenMind"
            Version="$(var.ProductVersion)"
            UpgradeCode="D9F1A8E2-4B7C-4F1D-9E6A-2C8B5A7D3E10"
            Scope="perMachine">
-    <SummaryInformation Description="ZenMind Exec Proxy remote workspace execution agent" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of ZenMind Exec Proxy is already installed." />
+    <SummaryInformation Codepage="936" Description="$(var.ProductName)" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of $(var.ProductName) is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
@@ -35,7 +36,7 @@
       </Component>
     </ComponentGroup>
 
-    <Feature Id="MainFeature" Title="ZenMind Exec Proxy" Level="1">
+    <Feature Id="MainFeature" Title="$(var.ProductName)" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
       <ComponentGroupRef Id="ConfigComponents" />
     </Feature>

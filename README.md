@@ -1,8 +1,8 @@
-# Exec Proxy · 远端执行与控制代理
+# 执行控制器
 
-`agent-exec-proxy` 是 ZenMind [Plan B](../agent-platform/plans/platform-link-tools.md) 中安装在远端开发机、桌面电脑或 Linux 服务器（设备 B）上的独立 **Go 1.26 纯后端应用（`CGO_ENABLED=0`）**，原生支持 **Linux、macOS、Windows（amd64 / arm64）**。
+`agent-exec-proxy` 是 ZenMind [Plan B](../agent-platform/plans/platform-link-tools.md) 中安装在远端开发机、桌面电脑或 Linux 服务器（设备 B）上的独立执行代理。macOS 提供菜单栏应用和控制面板。Go 1.26 命令行核心可在 Linux、macOS、Windows 的 amd64 和 arm64 架构上独立运行。
 
-代理主动向 `bot-gateway` 建立出站 WSS（`/link/v1`），**常态零入站端口**，不运行模型、不保存 Chat 数据库或 Agent 定义，拥有独立的标准无头登录、后台自动续期、系统服务生命周期与三层授权远程控制栈。
+代理主动向 `bot-gateway` 建立出站 WSS（`/link/v1`），**常态零入站端口**，不运行模型、不保存 Chat 数据库或 Agent 定义，支持独立的浏览器及无头登录、后台自动续期、系统服务生命周期与三层授权远程控制栈。
 
 完整四期架构与演进路线见 [docs/plans/README.md](docs/plans/README.md)：
 - [一期方案 · 原生安装、标准无头登录与 Plan B 工具闭环](docs/plans/phase-1.md)
@@ -18,26 +18,104 @@
 
 | 平台 | 安装包 | 构建入口 | 默认安装与服务托管 |
 | --- | --- | --- | --- |
-| **macOS** (arm64 / amd64 / Universal) | `.pkg`（+ Homebrew Formula） | `make package-macos-pkg`（或 `ARCH=universal bash packaging/macos/build-pkg.sh`） | `/Library/ZenMind/ExecProxy/` + `/usr/local/bin/agent-exec-proxy`，`launchd` |
+| **macOS 12+** (arm64 / amd64 / Universal) | `.dmg`、`.pkg`、命令行便携版 `.zip` | `make package-macos-pkg` 默认生成通用版 | `/Library/ZenMind/ExecProxy/` + `/usr/local/bin/agent-exec-proxy`，`launchd` |
 | **Windows** (amd64 / arm64) | `.msi`（WiX Toolset v4/v5） | `powershell -File packaging/windows/build-msi.ps1 -Arch amd64` | `C:\Program Files\ZenMind\ExecProxy\` + 系统 PATH，内置原生 Windows Service SCM |
 | **Linux** (amd64 / arm64) | `.deb` / `.rpm` | `make package-linux-deb`（零外部依赖生成 `.deb`）或 `make package-linux-nfpm`（生成 `.deb` + `.rpm`） | `/usr/bin/agent-exec-proxy` + `/etc/agent-exec-proxy/`，`systemd` |
 
 ---
 
-## 快速上手（初始化 → 无头登录 → 授权主控设备 → 后台常驻）
+## macOS 图形界面
 
-1. **初始化配置与受保护状态目录**（默认路径遵循各 OS 标准目录，也可 `-config` 显式指定）：
+1. 打开通用版 DMG，将应用拖进「应用程序」。也可使用 PKG 同时安装命令行工具。
+2. 打开应用，点击「登录」，ZenMind 会打开系统浏览器，CuteJ 会在应用内打开登录窗口。初次打开没有共享目录，登录不会自动启动代理。
+3. 在「工作区」点击「添加文件夹」。可以连续添加多个项目，每个目录都显示对应的远端路径。默认只读。
+4. 在「主控设备」查找同账号的设备，核对设备 ID 后授权。所有获准的设备共用同一份工作区列表和访问权限。
+5. 在「概览」启动代理。关闭窗口后菜单栏图标仍会保留。更改目录或权限前先暂停。退出应用会停止由本窗口启动的代理。
 
-```sh
-agent-exec-proxy init \
-  -gateway https://bot.example.com \
-  -issuer https://www.zenmind.cc \
-  -client-id zenmind-exec-proxy \
-  -workspace-id demo \
-  -workspace-root /path/to/project
+### 多目录访问
+
+两个项目可以分别挂载为 `@workspace/project` 和 `@workspace/docs`。每个挂载拥有独立目录句柄。添加同名文件夹会分配不同别名。移除目录不删除本地文件，移除最后一个目录会清空设备授权和文件权限。无法打开的目录会阻止启动，可以从列表移除后再选择。
+
+同一个设备绑定的 `/api/tools/describe` 返回 `workspacePaths`。配套的 Agent Platform 在 `device_select` 的 `current.workspacePaths` 中向智能体提供逻辑路径。旧主控可以通过已知逻辑路径访问。读取、预览、写入和编辑都要带上目录名。搜索可以使用 `@workspace` 跨目录查询，或指定某个目录。传输用对应别名作为 `rootId`。
+
+多目录配置在 `workspace` 中用 `folders` 代替旧的 `root`。示例如下。
+
+```json
+{
+  "id": "default",
+  "folders": [
+    {"name": "project", "root": "/Users/alex/Projects/client"},
+    {"name": "docs", "root": "/Users/alex/Documents/team"}
+  ],
+  "read": {"enabled": true}
+}
 ```
 
-2. **标准无头登录**（参考 `zenmind-desktop` Native OIDC 模型；优先走 **RFC 8628 Device Code** 无头流程，任意设备浏览器输入短码确认即可，也支持 `-browser` 本机 PKCE 与 `-manual` 粘贴回调）：
+路径必须是已有的本地目录。禁止父子目录重叠、根目录、个人主目录及包含代理凭据或配置的目录。面板和多目录配置禁止自由命令、整机桌面控制、SSH、远程浏览器、整机遥测和工作区外传输。下文的整机能力仅适用于显式配置的传统单目录命令行部署。
+
+### 命令行登录与分发
+
+安装包和便携包都内置了打包时选择的环境，支持 Apple 芯片和 Intel。无需安装 Go、Desktop 或另行下载环境包。分发时只发送一个包和对应的 `.sha256`。在下载目录运行 `shasum -a 256 -c 文件名.sha256` 可核对摘要。若 macOS 提示无法验证开发者，请先确认来源和完整性，再按 [Apple 说明](https://support.apple.com/zh-cn/102445) 操作。
+
+- 双击 `*-darwin-universal.pkg` 安装，完成后打开终端。若找不到命令，请使用 `/usr/local/bin/agent-exec-proxy`。
+- 无管理员权限时可用 `*-darwin-universal-portable.zip`。解压后进入对应的「品牌名 执行控制器」目录，给下文的每条命令加上 `./` 前缀。便携版和安装版共用当前用户的本地配置。
+
+ZenMind 用户运行以下命令，在系统浏览器完成登录，等终端显示 `Signed in successfully`。第二条命令显示 `Status: authenticated` 即可确认账号。
+
+```sh
+agent-exec-proxy login
+agent-exec-proxy whoami
+```
+
+CuteJ 的首次登录需要 macOS 图形应用。登录后，同一环境的命令行工具可以运行 `whoami`，并在后台续期。Windows 和 Linux 目前仅提供命令行版。
+
+首次直接登录会在全新的用户配置目录下创建独立空工作区，默认只读。已有配置继续使用原来的设置。配置、工作区和私有登录状态位于 `~/Library/Application Support/ZenMind/ExecProxy/` 下的 `proxy.json`、`workspace/` 和 `state/`。请勿分发这些文件。登录后其他设备仍没有访问权限，后台服务也需要单独启用。
+
+### 环境配置
+
+控制器从 [internal/config](internal/config) 的公开环境文件读取 `brand`、`auth.authMode` 和 `gatewayUrl`。应用名称为「品牌名 执行控制器」，侧栏固定为「执行控制器」。登录方式取自环境，导入后使用当前环境的品牌登录。安装包名和本机存储位置由构建时的环境决定。
+
+| 构建环境 | 应用 | 登录方式 | 设备网关 |
+| --- | --- | --- | --- |
+| [zenmind](internal/config/env.zenmind.json) | ZenMind 执行控制器 | 系统浏览器 OIDC + PKCE | `bot-gateway.zenmind.cc` |
+| [cutej-dev](internal/config/env.cutej-dev.json) | CuteJ 执行控制器 | 内嵌网页登录，开发环境 | `bot-gateway-dev.cutej.cc` |
+| [cutej-prod](internal/config/env.cutej-prod.json) | CuteJ 执行控制器 | 内嵌网页登录，生产环境 | `bot-gateway.cutej.cc` |
+
+打包需要 Go、Node.js、npm 和 Apple 命令行开发工具。Mac 图形应用内置 ripgrep。
+
+```sh
+make package-macos-pkg                       # 默认 zenmind
+make package-macos-pkg ENV_NAME=cutej-dev
+make package-macos-pkg ENV_NAME=cutej-prod
+```
+
+ZenMind 包位于 `dist/packages/`，两个 CuteJ 包分别位于 `dist/packages/cutej-dev/` 和 `dist/packages/cutej-prod/`。两个 CuteJ 应用在 Finder 中同名，安装到同一目录时会互相替换。每个版本独立保存用户配置和授权，CuteJ 的 macOS 用户目录分别为 `~/Library/Application Support/ZenMind/ExecProxy-cutej-dev/` 和 `~/Library/Application Support/ZenMind/ExecProxy-cutej-prod/`。PKG 安装的命令行路径和系统服务名为所有版本共用。
+
+要更新内置配置，可用下列命令读取相邻 Desktop 的 `brands/<品牌>/brand.json` 和环境目录的 `desktop-init.json`。生成工具只提取控制器使用的公开登录参数。网关单独指定。
+
+```sh
+go run ./tools/packenv -desktop ../zenmind-env/env.zenmind -gateway https://bot-gateway.zenmind.cc -out internal/config/env.zenmind.json
+go run ./tools/packenv -desktop ../zenmind-env/env.cutej-dev -gateway https://bot-gateway-dev.cutej.cc -out internal/config/env.cutej-dev.json
+go run ./tools/packenv -desktop ../zenmind-env/env.cutej-prod -gateway https://bot-gateway.cutej.cc -out internal/config/env.cutej-prod.json
+```
+
+独立导入包来自 `../zenmind-env/exec-proxy/env.<环境名>.json`。更新内置配置后，同步对应的公开 JSON，在本仓库运行 `python3 ../zenmind-env/package-exec-proxy.py zenmind`（也可选 `cutej-dev` 或 `cutej-prod`）。ZIP 输出到 `../zenmind-env/dist/`。主控端的设备网关另由 Desktop 环境中的 `platform-configs/device-link.yml` 管理，联调时请确认双方连接同一网关。
+
+ZenMind 使用公开客户端 `zenmind-desktop`。浏览器回调使用随机回环端口，手动流程使用配置中带端口的 `redirectUri`。CuteJ 使用独立的临时 WebKit 会话，在同源回调后检查会话并换票。账号信息由同源 UserInfo 服务确认，后台续期使用独立的刷新端点。应用不读取其他浏览器的 Cookie。
+
+自定义发行包可以用 `ENV_ZIP=/path/to/exec-proxy.zip make package-macos-pkg`，与 `ENV_NAME` 二选一。支持 JSON 或仅含 `env/exec-proxy.json` 的 ZIP。旧包可能还指向以前的设备网关，请核对设置中的实际地址。升级不会自动覆盖原配置。需要切换时先暂停、退出账号，再到「设置 → 环境」选择「恢复内置环境」或导入可信环境包。更换登录服务或网关后须重新登录、授权设备并设置权限。
+
+自有部署可复制这份 JSON 修改，首次初始化时显式指定 `init -env /path/to/env.json -workspace-root /path/to/project`。请仅使用可信环境文件，登录凭据和设备连接将交给其中指定的服务。初始化时将环境设置写入本地配置，后续运行不再读取源文件。已有自定义配置、显式指定的 `-config` 和系统服务配置不会自动切换环境。
+
+## 快速上手（指定工作区、登录、授权主控与后台常驻）
+
+1. **选择工作区**。若要使用已有项目，请在首次登录前初始化。默认配置使用系统标准目录。显式指定 `-config` 或 `-system` 时需先执行 `init`，后续命令带上同样的参数。
+
+```sh
+agent-exec-proxy init -workspace-id demo -workspace-root /path/to/project
+```
+
+2. **登录**。ZenMind 官网使用系统浏览器和 PKCE。通过 SSH 时可用 `login -manual`，在任意浏览器打开终端给出的链接，完成登录后将完整回调地址粘贴回该终端。手动模式不会启动回环服务，即使浏览器显示连接失败也可以复制地址。支持 RFC 8628 的自有部署可在环境中提供 `deviceAuthorizeUrl` 启用设备码登录。
 
 ```sh
 agent-exec-proxy login
@@ -84,7 +162,7 @@ agent-exec-proxy logout
 
 ## 工作区授权与撤权
 
-让主控和执行端用同一 ZenMind 账号登录并连接同一个 `bot-gateway`。登录只建立身份。代理还会核对 Gateway 注入的账号、主控设备 ID、目标、工作区和当前连接的绑定。可用 `expectedSubject` 固定账号。新配置的 `allowedDevices` 为空，`serve` 和 `check` 拒绝空白名单。`devices list -json` 会短暂注册本设备，应在启动前使用。已有运行实例时用 `access show` 离线查看本地授权。
+让主控和执行端用同一环境的同一账号登录并连接同一个 `bot-gateway`。登录只建立身份。代理还会核对 Gateway 注入的账号、主控设备 ID、目标、工作区和当前连接的绑定。可用 `expectedSubject` 固定账号。新配置的 `allowedDevices` 为空，`serve` 和 `check` 拒绝空白名单。`devices list -json` 会短暂注册本设备，应在启动前使用。已有运行实例时用 `access show` 离线查看本地授权。
 
 一个连接只提供一个 `workspace.id` 和 `workspace.root`。同一配置中的主控共用这组权限。`access set -tools` **替换完整权限列表**，省略的权限会关闭。
 
@@ -114,7 +192,7 @@ agent-exec-proxy access show
 agent-exec-proxy check && agent-exec-proxy service start
 ```
 
-多工作区或不同主控权限分别使用独立配置、私有 `stateDir`、设备注册和进程。不要复制已注册的状态目录。各实例的配置和私有状态都应放在所有导出工作区之外。示例假设项目目录已存在，主控 ID 用实际值替换。两个 `serve` 分别在两个终端运行，或配置独立的服务管理单元。内置 `service install` 在同一作用域使用固定服务名。
+若不同主控需要不同权限，可分别使用独立配置、私有 `stateDir`、设备注册和进程。不要复制已注册的状态目录。各实例的配置和私有状态都应放在所有导出工作区之外。示例假设项目目录已存在，主控 ID 用实际值替换。两个 `serve` 分别在两个终端运行，或配置独立的服务管理单元。内置 `service install` 在同一作用域使用固定服务名。
 
 ```sh
 base="$HOME/.config/exec-proxy"
@@ -190,8 +268,8 @@ make build-all
 原生包构建验证：
 
 ```sh
-make package-macos-pkg   # macOS 产出 dist/packages/agent-exec-proxy-*.pkg
-make package-linux-deb   # 产出 dist/packages/agent-exec-proxy_*_linux_{amd64,arm64}.deb
+make package-macos-pkg   # dist/packages/ 下的 Universal .pkg、便携 .zip 和对应校验文件
+make package-linux-deb   # 输出带品牌名的 amd64 和 arm64 两个 .deb 文件
 ```
 
 ### 当前验证边界说明

@@ -28,6 +28,7 @@ import (
 
 // RemoteServices bundles optional Phase 2-4 remote subsystems wired into Link v2.
 type RemoteServices struct {
+	Folders   *workspace.Folders
 	Consent   *consent.Controller
 	Telemetry *telemetry.Collector
 	Transfer  *transfer.Manager
@@ -64,7 +65,7 @@ type session struct {
 func newSession(cfg config.Config, subject, device, binding, negotiated string, root *os.Root, receipts receipt.Store, runner *execrunner.Runner, caps *capability.Registry, remote *RemoteServices) *session {
 	var search *workspace.Searcher
 	if cfg.SearchEnabled() && negotiated != ReadProtocol {
-		search = workspace.NewSearcher(cfg.Workspace.Search, cfg.Workspace.Root)
+		search = workspace.NewWorkspaceSearcher(cfg.Workspace)
 	}
 	conc := cfg.Exec.MaxConcurrency
 	if conc <= 0 {
@@ -135,7 +136,7 @@ func (s *session) offeredTools() []string { return s.localTools(false) }
 
 func (s *session) localTools(legacy bool) []string {
 	tools := make([]string, 0, 6)
-	if s.binding == "" {
+	if s.binding == "" || len(s.cfg.Workspace.Folders) > 0 && (s.remote == nil || s.remote.Folders == nil || s.cfg.CheckFolderScope() != nil) {
 		return tools
 	}
 	if s.cfg.ReadEnabled() {
@@ -190,7 +191,7 @@ func (s *session) handle(execCtx context.Context, f frame) frame {
 	if !slices.Contains(s.cfg.AllowedDevices, f.Actor.Device) {
 		return f.fail(403, "forbidden")
 	}
-	if s.binding == "" {
+	if s.binding == "" || len(s.cfg.Workspace.Folders) > 0 && (s.remote == nil || s.remote.Folders == nil || s.cfg.CheckFolderScope() != nil) {
 		return f.fail(403, "device_tools_unavailable")
 	}
 	if (f.Type == opCancel || f.Type == opStatus || f.Type == opPreview) && !s.allowsExec() {
@@ -206,6 +207,13 @@ func (s *session) handle(execCtx context.Context, f frame) frame {
 	case opStatus:
 		return s.handleStatus(f)
 	default:
+		if len(s.cfg.Workspace.Folders) > 0 {
+			switch f.Type {
+			case opTransferDescribe, opTransferList, opTransferUpload, opTransferDownload:
+			default:
+				return f.fail(403, "operation_forbidden")
+			}
+		}
 		if !s.allowsRemote() || s.remote == nil {
 			return f.fail(403, "operation_forbidden")
 		}
@@ -226,6 +234,13 @@ func (s *session) handleDescribe(f frame) frame {
 		"workspaceId":  s.cfg.Workspace.ID,
 		"bindingId":    s.binding,
 		"tools":        tools,
+	}
+	if len(s.cfg.Workspace.Folders) > 0 {
+		names := make([]string, 0, len(s.cfg.Workspace.Folders))
+		for _, dir := range s.cfg.Workspace.Folders {
+			names = append(names, "@workspace/"+dir.Name)
+		}
+		resp["workspacePaths"] = names
 	}
 	if s.allowsExec() && s.runner != nil {
 		facts := s.runner.Facts()
@@ -393,7 +408,19 @@ func (s *session) handleInvoke(execCtx context.Context, f frame) frame {
 		if jsonutil.StrictDecode(call.Arguments, &args) != nil || args.FilePath == "" {
 			return f.fail(400, "invalid_arguments")
 		}
-		res := workspace.ReadWithPolicy(s.root, args, s.cfg.Workspace.Read)
+		root := s.root
+		alias := ""
+		if len(s.cfg.Workspace.Folders) > 0 {
+			var valid bool
+			root, alias, args.FilePath, valid = s.remote.Folders.Resolve(args.FilePath, false)
+			if !valid {
+				return s.toolFailure(f, call, "path_forbidden")
+			}
+		}
+		res := workspace.ReadWithPolicy(root, args, s.cfg.Workspace.Read)
+		if alias != "" && res.Snapshot != nil {
+			res.Snapshot.Path = "@workspace/" + alias + strings.TrimPrefix(res.Snapshot.Path, "@workspace")
+		}
 		status := "ok"
 		if res.Result.ExitCode != 0 {
 			status = "error"
@@ -944,7 +971,7 @@ func (s *session) receiptKey(sourceDevice, runID, toolCallID string) receipt.Key
 		Subject:      s.subject,
 		SourceDevice: sourceDevice,
 		TargetDevice: s.device,
-		WorkspaceID:  s.cfg.Workspace.ID,
+		WorkspaceID:  s.receiptWorkspace(),
 		RunID:        runID,
 		ToolCallID:   toolCallID,
 	}

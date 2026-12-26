@@ -1,0 +1,32 @@
+__PRODUCT__  ·  macOS 12 或更新版本  ·  Apple 芯片及 Intel
+
+将解压出的 __PRODUCT__ 文件夹放到固定位置。打开“终端”，输入 cd 和一个空格，
+把这个文件夹拖到终端中，然后按回车。以下命令都在这个目录运行，无需 sudo。
+
+1. 登录并确认账号
+
+浏览器登录环境可运行 ./agent-exec-proxy login，在系统浏览器完成验证。
+使用内嵌网页登录的环境请先打开同一发行版的“__PRODUCT__”应用登录。
+执行 ./agent-exec-proxy whoami 查看账号，Status 为 authenticated 表示已登录。
+
+首次登录会创建一个空的只读工作区。如需使用已有项目，请在首次登录前先运行
+    ./agent-exec-proxy init -workspace-root "项目的完整路径"
+
+安装版和便携版共用当前用户的配置。配置和登录状态保存在
+~/Library/Application Support/ZenMind/ExecProxy__PROFILE_SUFFIX__/，不要把这个目录发给其他人。
+
+2. 按需授权主控
+
+    ./agent-exec-proxy devices list
+
+确认主控设备使用同一个账号，核对设备名称和 ID。将下面的 ID 换成你信任的主控设备 ID。
+
+    ./agent-exec-proxy devices allow ID
+    ./agent-exec-proxy check
+    ./agent-exec-proxy serve
+
+按 Control+C 停止前台运行。退出账号请运行 ./agent-exec-proxy logout。
+
+此便携包未由 Apple 公证。遇到无法验证开发者的提示时，请先核对来源和 SHA-256。
+如确认可信，可按 Apple 说明在“系统设置”→“隐私与安全性”中选择“仍要打开”。
+https://support.apple.com/zh-cn/102445

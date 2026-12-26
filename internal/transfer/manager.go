@@ -24,6 +24,7 @@ import (
 	"github.com/linlay/agent-exec-proxy/internal/config"
 	"github.com/linlay/agent-exec-proxy/internal/consent"
 	"github.com/linlay/agent-exec-proxy/internal/streamrelay"
+	"github.com/linlay/agent-exec-proxy/internal/workspace"
 )
 
 type Actor struct {
@@ -91,15 +92,16 @@ type DownloadRequest struct {
 }
 
 type DownloadResult struct {
-	RootID     string `json:"rootId"`
-	Path       string `json:"path"`
-	SizeBytes  int64  `json:"sizeBytes"`
-	Offset     int64  `json:"offset,omitempty"`
-	BytesSent  int64  `json:"bytesSent"`
-	SHA256     string `json:"sha256"`
+	RootID    string `json:"rootId"`
+	Path      string `json:"path"`
+	SizeBytes int64  `json:"sizeBytes"`
+	Offset    int64  `json:"offset,omitempty"`
+	BytesSent int64  `json:"bytesSent"`
+	SHA256    string `json:"sha256"`
 }
 
 type Manager struct {
+	folders    *workspace.Folders
 	gatewayURL string
 	cfg        config.FileTransferConfig
 	roots      map[string]string
@@ -142,6 +144,12 @@ func NewManager(gatewayURL string, cfg config.FileTransferConfig, workspaceRoot 
 	}
 }
 
+// UseFolders pins transfers to the same handles as the file tools.
+func (m *Manager) UseFolders(folders *workspace.Folders) {
+	m.folders = folders
+	m.rootOrder = folders.Order
+	m.roots = nil
+}
 func (m *Manager) Enabled() bool {
 	return m.cfg.UploadEnabled || m.cfg.DownloadEnabled
 }
@@ -163,6 +171,17 @@ func (m *Manager) Describe() DescribeResult {
 func (m *Manager) openRoot(rootID string) (string, *os.Root, error) {
 	if rootID == "" && len(m.rootOrder) > 0 {
 		rootID = m.rootOrder[0]
+	}
+	if m.folders != nil {
+		parent, alias, _, valid := m.folders.Resolve(rootID, true)
+		if !valid || alias != rootID {
+			return "", nil, errors.New("transfer_root_forbidden")
+		}
+		child, err := parent.OpenRoot(".")
+		if err != nil {
+			return "", nil, errors.New("transfer_root_unavailable")
+		}
+		return rootID, child, nil
 	}
 	dir, ok := m.roots[rootID]
 	if !ok {
@@ -539,7 +558,7 @@ func openRegularNoSymlink(root *os.Root, localName string) (*os.File, fs.FileInf
 		return nil, nil, errors.New("file_unavailable")
 	}
 	opened, err := f.Stat()
-	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) || !workspace.SingleLink(f, opened) {
 		_ = f.Close()
 		return nil, nil, errors.New("file_unavailable")
 	}
