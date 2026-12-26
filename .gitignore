@@ -6,19 +6,52 @@
 
 # Go test and coverage artifacts
 *.test
+*.test.exe
 *.out
-coverage.out
+*.coverprofile
+coverage.html
 *.prof
+*.pprof
+/.gocache/
 
-# Local configs, runtime state, secrets, and logs
-/proxy.json
+# Local proxy profiles and backups. Keep shareable examples visible.
+proxy.json
+proxy.json.bak
+proxy.json.old
+/proxy.*.json
+/proxy-*.json
+!/proxy*.example.json
 /configs/**/*.json
+/configs/**/*.json.bak
+/configs/**/*.json.old
 !/configs/**/*.example.json
+
+# Local workspaces and per-instance state directories
 /.state/
+/.state-*/
 /state/
+/*-state/
 /identity/
 /workspace/
 /logs/
+
+# Runtime files also occur under custom -state-dir paths.
+sso-credentials.json
+sso-credentials.json.*
+link-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*.json
+grants.json
+**/receipts/rcpt-*.json
+**/audit/audit.jsonl
+**/audit/audit.jsonl.1
+instance.lock
+control.sock
+
+# Interrupted config, state, file-write and transfer operations
+.tmp-*
+.proxy-tmp-*
+.proxy-xfer-*
+
+# Secrets and logs
 .env
 .env.*
 !.env.example
@@ -27,6 +60,7 @@ coverage.out
 *.pfx
 *.p12
 *.log
+*.log.[0-9]*
 
 # IDE and editor metadata
 .idea/
