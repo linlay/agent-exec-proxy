@@ -21,7 +21,7 @@ agent-exec-proxy/
 │   ├── identity/                # 对齐 zenmind-desktop 的 Native OIDC + RFC 8628 无头登录、凭据库与单飞续期
 │   ├── capability/              # 统一能力注册表（一期工具能力；预留二~四期扩展注册位）
 │   ├── receipt/                 # 持久收据账本（前置落盘、并发合并、异参冲突、重启 unknown、TTL 防重放）
-│   ├── workspace/               # os.Root 受控文件操作：file_read（三平台加固）+ file_write（互斥条件原子写）
+│   ├── workspace/               # os.Root 受控读取、搜索、写入、编辑与只读预检
 │   ├── execrunner/              # 受控前台 Shell：Bash/PowerShell 探测、进程组/Job Object 整树强杀、最小环境与 OS 沙箱
 │   ├── link/                    # 出站 WSS 控制面、协议协商、并发工作池、串行帧写、活跃调用表（describe/invoke/cancel/status）
 │   └── service/                 # 跨平台后台服务管理（macOS launchd / Windows Service SCM / Linux systemd）
@@ -45,18 +45,21 @@ agent-exec-proxy/
 ## 3. Plan B 远端工具执行闭环
 
 - **并发调度与协议协商（`internal/link`）**：
+  - [工作区授权与撤权](../../README.md#工作区授权与撤权) 说明同账号登录、单连接单工作区、独立权限开关和多实例隔离。注册帧顶层 `tools` 与回执 `data.tools` 取交集。未返回列表时禁用新增搜索、编辑及预检。
   - 只读、执行和远控分别声明 `workspace-read-v1`、`workspace-exec-v1` 和 `workspace-remote-v2`，只接受 Gateway 对同一协议的确认。
-  - 读循环仅做校验派发；有界并发执行池（总并发默认 256，单路径写互斥，Shell 并发默认 4）+ 单一串行 WebSocket writer。
-  - 支持 `/api/tools/describe`（含 OS/Arch/Shell/Sandbox/Limits 事实，绝不暴露宿主绝对路径）、`/api/tools/invoke`（普通载荷上限 32 KiB，`file_write` 按文件上限的 6 倍加 64 KiB 校验 JSON、绑定/账号/白名单/非自调用核验）、`/api/tools/cancel`、`/api/tools/status`。
+  - 读循环仅做校验派发；有界并发执行池（总并发默认 256，写入和编辑共用单路径锁，显式协商的 Shell 串行运行）+ 单一串行 WebSocket writer。
+  - 支持 `/api/tools/describe`（含 OS/Arch/Shell/Sandbox/Limits 事实，绝不暴露宿主绝对路径）、`/api/tools/invoke`（普通载荷上限 32 KiB，`file_write` 按文件上限的 6 倍加 64 KiB 校验 JSON、绑定/账号/白名单/非自调用核验）、`/api/tools/preview`（写入或编辑共用预检与执行引擎，不写盘、不登记收据）、`/api/tools/cancel`、`/api/tools/status`。
 - **持久收据（`internal/receipt`）**：
   - 唯一键 `sha256(gateway, subject, sourceDevice, targetDevice, workspaceId, runId, toolCallId)` + 规范参数摘要 `argsSha256`。
-  - 副作用前先 `fsync` 落盘 `running`；同键同参在途共享结果、终态直接复放；同键异参返回 `409 receipt_conflict`；进程重启将遗留 `running` 标为 `unknown`（禁止重放）；超过 TTL 拒绝过期重放（`409 receipt_expired`）。
-  - `file_write` 和 `bash` 必须携带首次调用的 `issuedAtUnix`（Unix 秒）。启动时和每小时清理过期结果，7 天加 60 秒后回收防重放记录。
+  - 副作用前先 `fsync` 落盘 `running`；同键同参在途共享结果、终态直接复放；同键异参返回 `idempotency_conflict`（旧版 `409 receipt_conflict`）；进程重启将遗留 `running` 标为 `unknown`（禁止重放）；超过 TTL 拒绝过期重放（`request_expired`，旧版 `409 receipt_expired`）。
+  - `file_write`、`file_edit` 和 `bash` 必须携带首次调用的 `issuedAtUnix`（Unix 秒）。启动时和每小时清理过期结果，7 天加 60 秒后回收防重放记录。
 - **受控工作区读写（`internal/workspace`）**：
   - `file_read`：保持 `os.Root` 边界、1 MiB 文件 / 64 KiB 单页、UTF-8 与 SHA-256 快照；补齐 Windows Reparse Point/Junction 检测、UNC 路径与保留设备名拒绝。
+  - `file_glob`、`file_grep` 由 `workspace.search.enabled` 控制，使用代理探测的 ripgrep。只检索已过滤的工作区文件，结果受分页和传输预算限制。
+  - `file_edit` 由 `workspace.edit.enabled` 控制。预检和调用最多 8 MiB。核对目标 SHA-256、原文匹配及 `readRanges`，结果提供 `lineEdits` 和 `lineStats`。
   - `file_write`（默认关闭）：强制互斥 `ifAbsent: true`（独占新建，可选安全建父目录）或 `expectedFile: {path, sha256}`（临写复验，冲突返回 `file_modified_since_read`）；同目录临时文件 `Sync` + 跨平台原子替换，返回新 `fileSnapshot`。
 - **受控前台 Shell（`internal/execrunner`）**：
-  - 默认关闭；Linux/macOS 探测 `bash`（`--noprofile --norc -o pipefail -c`），Windows 探测 `pwsh` 7.4+ / `powershell.exe` 5.1，冻结二进制路径与 SHA-256 上报至 `describe`。
+  - 默认关闭；Linux/macOS 探测 `bash`（`--noprofile --norc -o pipefail -c`），Windows 探测 `pwsh` 7.4+ / `powershell.exe` 5.1，`describe` 上报解释器名称与 SHA-256。显式协商只允许 `required` 且文件系统读写隔离的 macOS / Linux 后端，Windows 不声明命令能力。
   - Unix 使用独立进程组 `Setpgid` + `-pgid` (`SIGTERM` → 宽限 → `SIGKILL`)；Windows 使用 Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) 强制终结整棵进程树。
   - 非交互 stdin、最小清洗环境（不透传主控 env/凭据、隐藏 `stateDir`/配置）、相对 `@workspace` CWD、输出硬上限 UTF-8 安全截断、超时对齐 Gateway 2 分钟上限。
   - OS 沙箱：macOS `sandbox-exec`（Seatbelt）、Linux `bwrap`、Windows Job Object + 隔离临时目录；策略 `required`（默认 fail-closed） / `best_effort` / `off`。

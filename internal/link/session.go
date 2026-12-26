@@ -51,6 +51,8 @@ type session struct {
 	capabilities *capability.Registry
 	remote       *RemoteServices
 	execSem      chan struct{}
+	search       *workspace.Searcher
+	accepted     []string // nil only for legacy peers with no data.tools
 
 	// Fixed stripes bound memory even for invalid or short-lived paths.
 	pathLocks [64]sync.Mutex
@@ -60,6 +62,10 @@ type session struct {
 }
 
 func newSession(cfg config.Config, subject, device, binding, negotiated string, root *os.Root, receipts receipt.Store, runner *execrunner.Runner, caps *capability.Registry, remote *RemoteServices) *session {
+	var search *workspace.Searcher
+	if cfg.SearchEnabled() && negotiated != ReadProtocol {
+		search = workspace.NewSearcher(cfg.Workspace.Search, cfg.Workspace.Root)
+	}
 	conc := cfg.Exec.MaxConcurrency
 	if conc <= 0 {
 		conc = config.DefaultExecConcurrency
@@ -76,6 +82,7 @@ func newSession(cfg config.Config, subject, device, binding, negotiated string, 
 		capabilities: caps,
 		remote:       remote,
 		execSem:      make(chan struct{}, conc),
+		search:       search,
 		activeCalls:  map[string]context.CancelFunc{},
 	}
 }
@@ -95,7 +102,7 @@ func (s *session) recordActivity(name, status string, startedAt time.Time) {
 }
 
 func (s *session) pathMutex(path string) *sync.Mutex {
-	key := strings.ToLower(strings.TrimPrefix(path, "@workspace/"))
+	key := strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(path), "@workspace/"), "./")
 	return &s.pathLocks[crc32.ChecksumIEEE([]byte(key))%uint32(len(s.pathLocks))]
 }
 
@@ -122,25 +129,51 @@ func (s *session) cancelActive(keyID string) bool {
 	return false
 }
 
-func (s *session) enabledTools() []string {
+// A protocol is only an upper bound. For upgraded peers the explicit
+// registration intersection also governs invoke and preview, not just describe.
+func (s *session) offeredTools() []string { return s.localTools(false) }
+
+func (s *session) localTools(legacy bool) []string {
+	tools := make([]string, 0, 6)
 	if s.binding == "" {
-		return nil
+		return tools
 	}
-	tools := make([]string, 0, 3)
 	if s.cfg.ReadEnabled() {
 		tools = append(tools, "file_read")
 	}
 	if s.allowsExec() {
+		if !legacy && s.cfg.SearchEnabled() && s.search != nil {
+			tools = append(tools, "file_glob", "file_grep")
+		}
 		if s.cfg.WriteEnabled() {
 			tools = append(tools, "file_write")
 		}
-		if s.runner != nil {
-			if ok, _ := s.runner.Available(); ok {
+		if !legacy && s.cfg.EditEnabled() {
+			tools = append(tools, "file_edit")
+		}
+		if s.cfg.ExecEnabled() && s.runner != nil {
+			ok, _ := s.runner.Available()
+			if ok && (legacy || s.runner.RemoteAvailable()) {
 				tools = append(tools, "bash")
 			}
 		}
 	}
 	return tools
+}
+
+func (s *session) acceptTools(ack []string) {
+	s.accepted = slices.DeleteFunc(s.offeredTools(), func(name string) bool { return !slices.Contains(ack, name) })
+	// Front-end shell calls must serialize for the lifetime of the binding.
+	s.execSem = make(chan struct{}, 1)
+}
+
+func (s *session) enabledTools() []string {
+	if s.accepted != nil {
+		return s.accepted
+	}
+	// A pre-tools gateway acknowledges the protocol alone. Keep its
+	// historical behavior, without enabling search, edit or preview.
+	return s.localTools(true)
 }
 
 func (s *session) handle(execCtx context.Context, f frame) frame {
@@ -160,13 +193,13 @@ func (s *session) handle(execCtx context.Context, f frame) frame {
 	if s.binding == "" {
 		return f.fail(403, "device_tools_unavailable")
 	}
-	if (f.Type == opCancel || f.Type == opStatus) && !s.allowsExec() {
+	if (f.Type == opCancel || f.Type == opStatus || f.Type == opPreview) && !s.allowsExec() {
 		return f.fail(403, "operation_forbidden")
 	}
 	switch f.Type {
 	case opDescribe:
 		return s.handleDescribe(f)
-	case opInvoke:
+	case opInvoke, opPreview:
 		return s.handleInvoke(execCtx, f)
 	case opCancel:
 		return s.handleCancel(f)
@@ -181,20 +214,47 @@ func (s *session) handle(execCtx context.Context, f frame) frame {
 }
 
 func (s *session) handleDescribe(f frame) frame {
+	if len(f.Payload) > maxInvokePayloadBytes {
+		return f.fail(413, "request_too_large")
+	}
 	if len(f.Payload) != 0 && jsonutil.StrictDecode(f.Payload, &struct{}{}) != nil {
 		return f.fail(400, "invalid_request")
 	}
+	tools := s.enabledTools()
 	resp := map[string]any{
 		"toolProtocol": s.negotiated,
 		"workspaceId":  s.cfg.Workspace.ID,
 		"bindingId":    s.binding,
-		"tools":        s.enabledTools(),
+		"tools":        tools,
 	}
 	if s.allowsExec() && s.runner != nil {
-		resp["runtime"] = s.runner.Facts()
+		facts := s.runner.Facts()
+		facts.MaxWriteBytes = s.cfg.Workspace.Write.MaxFileBytes
+		if s.accepted != nil {
+			facts.MaxConcurrency = 1
+			facts.MaxOutputBytes = min(facts.MaxOutputBytes, config.DefaultExecOutputBytes)
+		}
+		resp["runtime"] = facts
 	}
 	if s.allowsExec() && s.capabilities != nil {
-		resp["capabilities"] = s.capabilities.Report()
+		health := s.capabilities.Report()
+		for i := range health {
+			allowed := true
+			switch health[i].Name {
+			case "workspace.read":
+				allowed = slices.Contains(tools, "file_read")
+			case "workspace.search":
+				allowed = slices.Contains(tools, "file_glob") || slices.Contains(tools, "file_grep")
+			case "workspace.write":
+				allowed = slices.Contains(tools, "file_write")
+			case "workspace.edit":
+				allowed = slices.Contains(tools, "file_edit")
+			case "exec.shell":
+				allowed = slices.Contains(tools, "bash")
+			}
+			health[i].Available = health[i].Available && allowed
+		}
+		resp["capabilities"] = health
 	}
 	if s.allowsRemote() && s.remote != nil {
 		remoteSummary := map[string]any{
@@ -289,35 +349,46 @@ func (s *session) handleStatus(f frame) frame {
 }
 
 func (s *session) handleInvoke(execCtx context.Context, f frame) frame {
-	limit := maxInvokePayloadBytes
-	if s.allowsExec() && s.cfg.WriteEnabled() {
-		n := s.cfg.Workspace.Write.MaxFileBytes
-		if n <= 0 {
-			n = config.DefaultWriteMaxFileBytes
-		}
-		// JSON can use six bytes per input byte. Reserve space for both paths and IDs.
-		limit = 6*n + (64 << 10)
-	}
-	if len(f.Payload) > limit {
+	if len(f.Payload) > maxWritePayloadBytes || (!s.allowsExec() && len(f.Payload) > maxInvokePayloadBytes) {
 		return f.fail(413, "request_too_large")
 	}
 	var call invocation
-	if jsonutil.StrictDecode(f.Payload, &call) != nil || !jsonutil.ValidText(call.RunID, 256) || !jsonutil.ValidText(call.ToolCallID, 256) {
+	if jsonutil.StrictDecode(f.Payload, &call) != nil || !jsonutil.ValidText(call.RunID, 256) || !jsonutil.ValidText(call.ToolCallID, 256) ||
+		call.TimeoutMS < 0 || len(call.Arguments) == 0 || call.Arguments[0] != '{' {
 		return f.fail(400, "invalid_request")
 	}
-	if call.Tool != "file_write" && len(f.Payload) > maxInvokePayloadBytes {
+	limit := maxInvokePayloadBytes
+	if s.allowsExec() {
+		switch call.Tool {
+		case "file_write":
+			n := s.cfg.Workspace.Write.MaxFileBytes
+			if n <= 0 {
+				n = config.DefaultWriteMaxFileBytes
+			}
+			limit = min(maxWritePayloadBytes, 6*n+(64<<10))
+		case "file_edit":
+			limit = maxEditPayloadBytes
+		}
+	}
+	if len(f.Payload) > limit {
 		return f.fail(413, "request_too_large")
 	}
 	if call.WorkspaceID != s.cfg.Workspace.ID || call.BindingID != s.binding {
 		return f.fail(409, "binding_changed")
 	}
 
+	if !slices.Contains(s.enabledTools(), call.Tool) {
+		return f.fail(403, "tool_unsupported")
+	}
+	if f.Type == opPreview {
+		if s.accepted == nil || (call.Tool != "file_write" && call.Tool != "file_edit") {
+			return f.fail(403, "tool_unsupported")
+		}
+		return s.preview(execCtx, f, call)
+	}
 	started := time.Now()
 	switch call.Tool {
 	case "file_read":
-		if !s.cfg.ReadEnabled() {
-			return f.fail(403, "tool_unsupported")
-		}
 		var args workspace.ReadArgs
 		if jsonutil.StrictDecode(call.Arguments, &args) != nil || args.FilePath == "" {
 			return f.fail(400, "invalid_arguments")
@@ -334,39 +405,14 @@ func (s *session) handleInvoke(execCtx context.Context, f frame) frame {
 			workspace.ReadResult
 		}{call.ToolCallID, s.binding, res})
 
-	case "file_write":
-		if !s.allowsExec() || !s.cfg.WriteEnabled() {
-			return f.fail(403, "tool_unsupported")
-		}
-		var args workspace.WriteArgs
-		if jsonutil.StrictDecode(call.Arguments, &args) != nil || args.FilePath == "" {
-			return f.fail(400, "invalid_arguments")
-		}
-		return s.invokeWithReceipt(execCtx, f, call, func(callCtx context.Context) (receipt.Status, any, string) {
-			_ = callCtx
-			mu := s.pathMutex(args.FilePath)
-			mu.Lock()
-			res := workspace.WriteWithPolicy(s.root, args, s.cfg.Workspace.Write)
-			mu.Unlock()
-			payload := struct {
-				ToolCallID string `json:"toolCallId"`
-				BindingID  string `json:"bindingId"`
-				workspace.WriteResult
-			}{call.ToolCallID, s.binding, res}
-			if res.Result.ExitCode == 0 {
-				s.recordActivity("file_write", "ok", started)
-				return receipt.StatusCompleted, payload, ""
-			}
-			s.recordActivity("file_write", "error", started)
-			return receipt.StatusFailed, payload, res.Result.Error
-		})
+	case "file_glob", "file_grep":
+		return s.invokeSearch(execCtx, f, call)
+	case "file_write", "file_edit":
+		return s.invokeMutation(execCtx, f, call)
 
 	case "bash":
-		if !s.allowsExec() || s.runner == nil {
-			return f.fail(403, "tool_unsupported")
-		}
-		if ok, _ := s.runner.Available(); !ok {
-			return f.fail(403, "tool_unsupported")
+		if s.accepted != nil && !s.runner.RemoteAvailable() {
+			return f.fail(409, "binding_changed")
 		}
 		var args execrunner.ExecArgs
 		if jsonutil.StrictDecode(call.Arguments, &args) != nil || args.Command == "" {
@@ -388,7 +434,18 @@ func (s *session) handleInvoke(execCtx context.Context, f frame) frame {
 					execrunner.ExecResult
 				}{call.ToolCallID, s.binding, res}, "exec_cancelled"
 			}
+			// The binary may have changed while this call waited for the slot.
+			if s.accepted != nil && !s.runner.RemoteAvailable() {
+				return receipt.StatusFailed, map[string]any{
+					"toolCallId": call.ToolCallID, "bindingId": s.binding,
+					"result": workspace.Result{ExitCode: -1, Error: "sandbox_unavailable"},
+				}, "sandbox_unavailable"
+			}
 			res := s.runner.Execute(callCtx, s.root, args)
+			if s.accepted != nil && len(res.Result.Output) > config.DefaultExecOutputBytes {
+				res.Result.Output = strings.ToValidUTF8(res.Result.Output[:config.DefaultExecOutputBytes], "")
+				res.Truncated = true
+			}
 			payload := struct {
 				ToolCallID string `json:"toolCallId"`
 				BindingID  string `json:"bindingId"`
@@ -812,8 +869,14 @@ func (s *session) invokeWithReceipt(execCtx context.Context, f frame, call invoc
 	if err != nil {
 		switch {
 		case errors.Is(err, receipt.ErrConflict):
+			if s.accepted != nil {
+				return s.toolFailure(f, call, "idempotency_conflict")
+			}
 			return f.fail(409, "receipt_conflict")
 		case errors.Is(err, receipt.ErrExpired):
+			if s.accepted != nil {
+				return s.toolFailure(f, call, "request_expired")
+			}
 			return f.fail(409, "receipt_expired")
 		default:
 			return f.fail(500, "receipt_unavailable")
@@ -848,6 +911,11 @@ func (s *session) invokeWithReceipt(execCtx context.Context, f frame, call invoc
 		return f.fail(500, "receipt_persist_failed")
 	}
 	return s.replyFromReceipt(f, call.ToolCallID, rec)
+}
+
+func (s *session) toolFailure(f frame, call invocation, code string) frame {
+	return f.reply(map[string]any{"toolCallId": call.ToolCallID, "bindingId": s.binding,
+		"result": workspace.Result{ExitCode: -1, Error: code}})
 }
 
 func (s *session) replyFromReceipt(f frame, toolCallID string, rec receipt.Record) frame {

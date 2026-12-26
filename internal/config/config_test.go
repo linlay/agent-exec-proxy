@@ -52,7 +52,7 @@ func TestLoadDefaultsAndStrictValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected load error: %v", err)
 	}
-	if !loaded.ReadEnabled() || loaded.WriteEnabled() || loaded.ExecEnabled() || loaded.WantsRemoteProtocol() {
+	if !loaded.ReadEnabled() || loaded.SearchEnabled() || loaded.EditEnabled() || loaded.WantsExecProtocol() || loaded.WriteEnabled() || loaded.ExecEnabled() || loaded.WantsRemoteProtocol() {
 		t.Fatalf("unexpected default permissions: read=%t write=%t exec=%t remote=%t",
 			loaded.ReadEnabled(), loaded.WriteEnabled(), loaded.ExecEnabled(), loaded.WantsRemoteProtocol())
 	}
@@ -122,6 +122,8 @@ func TestLoadDefaultsAndStrictValidation(t *testing.T) {
 		func(c *Config) { c.StateDir = c.Workspace.Root },
 		func(c *Config) { c.Workspace.Root = filepath.Dir(cfgPath) },
 		func(c *Config) { c.StateDir = filepath.Dir(cfgPath) },
+		func(c *Config) { c.Workspace.Search.RipgrepPath = "relative/rg" },
+		func(c *Config) { c.Workspace.Write.DenyGlobs = []string{"["} },
 		func(c *Config) { c.Exec.MaxTimeoutSeconds = 121 },
 		func(c *Config) { c.Exec.Sandbox.Policy = "invalid" },
 		// Remote Phase 2-4 invalid policies:

@@ -2,9 +2,11 @@ package workspace
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,203 +24,306 @@ type ExpectedFile struct {
 }
 
 type WriteArgs struct {
-	FilePath     string        `json:"filePath"`
-	Content      string        `json:"content"`
-	Encoding     string        `json:"encoding,omitempty"`
-	IfAbsent     bool          `json:"ifAbsent,omitempty"`
-	ExpectedFile *ExpectedFile `json:"expectedFile,omitempty"`
+	FilePath      string        `json:"filePath"`
+	Content       string        `json:"content"`
+	Encoding      string        `json:"encoding,omitempty"`
+	IfAbsent      bool          `json:"ifAbsent,omitempty"`
+	ExpectedFile  *ExpectedFile `json:"expectedFile,omitempty"`
+	PreviewDigest string        `json:"previewDigest,omitempty"`
 }
 
 type WriteResult struct {
-	Result         Result    `json:"result"`
-	Snapshot       *Snapshot `json:"fileSnapshot,omitempty"`
-	Created        bool      `json:"created,omitempty"`
-	Overwritten    bool      `json:"overwritten,omitempty"`
-	PreviousSHA256 string    `json:"previousSha256,omitempty"`
+	Result         Result     `json:"result"`
+	Snapshot       *Snapshot  `json:"fileSnapshot,omitempty"`
+	Created        bool       `json:"created,omitempty"`
+	Overwritten    bool       `json:"overwritten,omitempty"`
+	PreviousSHA256 string     `json:"previousSha256,omitempty"`
+	BytesWritten   int        `json:"bytesWritten,omitempty"`
+	Replacements   int        `json:"replacements,omitempty"`
+	ReplaceAll     bool       `json:"replaceAll,omitempty"`
+	LineEdits      []LineEdit `json:"lineEdits,omitempty"`
+	LineStats      *LineStats `json:"lineStats,omitempty"`
+}
+
+type PreviewArgs struct {
+	Tool         string        `json:"tool"`
+	FilePath     string        `json:"filePath"`
+	Encoding     string        `json:"encoding,omitempty"`
+	Content      string        `json:"content,omitempty"`
+	OldString    string        `json:"oldString,omitempty"`
+	NewString    string        `json:"newString,omitempty"`
+	ReplaceAll   bool          `json:"replaceAll,omitempty"`
+	CheckAbsent  bool          `json:"checkAbsent,omitempty"`
+	ExpectedFile *ExpectedFile `json:"expectedFile,omitempty"`
+}
+
+type Preview struct {
+	Path             string      `json:"path"`
+	Exists           bool        `json:"exists"`
+	SHA256           string      `json:"sha256,omitempty"`
+	TotalLines       int         `json:"totalLines"`
+	Matches          []LineRange `json:"matches,omitempty"`
+	Diff             string      `json:"diff,omitempty"`
+	PreviewDigest    string      `json:"previewDigest"`
+	ReplacementCount int         `json:"replacementCount,omitempty"`
+}
+
+// Mutation is the common input to validation, preview and commit. Scope binds
+// an optional preview to the authenticated caller, binding and invocation.
+type Mutation struct {
+	PreviewArgs
+	ReadRanges    []LineRange
+	PreviewDigest string
+	Scope         string
+}
+
+func (a WriteArgs) Mutation() Mutation {
+	return Mutation{PreviewArgs: PreviewArgs{Tool: "file_write", FilePath: a.FilePath, Encoding: a.Encoding,
+		Content: a.Content, CheckAbsent: a.IfAbsent, ExpectedFile: a.ExpectedFile}, PreviewDigest: a.PreviewDigest}
+}
+
+type change struct {
+	preview       Preview
+	name          string
+	before, after []byte
+	mode          os.FileMode
+	limit         int
+	edits         []LineEdit
+	stats         LineStats
+}
+
+func (m Mutation) failureCode(code string) string {
+	if m.Tool == "file_edit" {
+		switch code {
+		case "file_not_found":
+			return "file_edit_file_not_found"
+		case "file_modified_since_read":
+			return "file_edit_modified_since_read"
+		case "file_already_exists":
+			return "file_edit_file_exists"
+		}
+	}
+	return code
+}
+
+func (m Mutation) prepare(root *os.Root, cfg config.WorkspaceConfig, preview bool) (*change, string) {
+	edit := m.Tool == "file_edit"
+	if (!edit && m.Tool != "file_write") || (edit && m.Content != "") ||
+		(!edit && (m.OldString != "" || m.NewString != "" || m.ReplaceAll)) {
+		return nil, "invalid_arguments"
+	}
+	if (edit && !cfg.Edit.Enabled) || (!edit && !cfg.Write.Enabled) {
+		return nil, "write_disabled"
+	}
+	if m.Encoding != "" && !strings.EqualFold(m.Encoding, "utf-8") {
+		return nil, "unsupported_encoding"
+	}
+	if m.CheckAbsent && m.ExpectedFile != nil {
+		return nil, "invalid_precondition"
+	}
+	if !m.CheckAbsent && m.ExpectedFile == nil {
+		return nil, "precondition_required"
+	}
+	if m.CheckAbsent && (m.OldString != "" || len(m.ReadRanges) > 0 || (preview && (m.Content != "" || m.NewString != "" || m.ReplaceAll))) {
+		return nil, "invalid_arguments"
+	}
+	name, ok := localPath(m.FilePath)
+	if !ok || matchesDenyGlobs(filepath.ToSlash(name), cfg.Write.DenyGlobs) {
+		return nil, "path_forbidden"
+	}
+	c := &change{name: name, mode: 0644, limit: cfg.Write.MaxFileBytes}
+	if c.limit <= 0 {
+		c.limit = config.DefaultWriteMaxFileBytes
+	}
+	c.preview.Path = "@workspace/" + filepath.ToSlash(name)
+	for _, s := range []string{m.Content, m.NewString, m.OldString} {
+		if !utf8.ValidString(s) || strings.IndexByte(s, 0) >= 0 {
+			return nil, "unsupported_content"
+		}
+		if len(s) > c.limit {
+			if edit {
+				return nil, "file_edit_content_too_large"
+			}
+			return nil, "file_too_large"
+		}
+	}
+	if m.ExpectedFile != nil {
+		exp, valid := localPath(m.ExpectedFile.Path)
+		if !valid || exp != name || !validHexSHA256(m.ExpectedFile.SHA256) {
+			return nil, "invalid_precondition"
+		}
+	}
+	// Never create parent directories as part of validation or preview.
+	if err := ensureParentChain(root, name, false); err != nil {
+		if !errors.Is(err, errParentMissing) {
+			return nil, "path_forbidden"
+		}
+		if !m.CheckAbsent {
+			return nil, m.failureCode("file_not_found")
+		}
+		if !cfg.Write.AllowCreateParents {
+			return nil, "parent_not_found"
+		}
+	}
+	if m.CheckAbsent {
+		if info, err := root.Lstat(name); err == nil {
+			if isReparseOrSymlink(info) {
+				return nil, "path_forbidden"
+			}
+			return nil, m.failureCode("file_already_exists")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, "file_unavailable"
+		}
+	} else {
+		data, info, code := existingFile(root, name, m.ExpectedFile.SHA256, c.limit)
+		if code != "" {
+			return nil, m.failureCode(code)
+		}
+		c.before, c.mode = data, info.Mode().Perm()
+		c.preview.Exists = true
+		c.preview.SHA256 = strings.ToLower(m.ExpectedFile.SHA256)
+		c.preview.TotalLines = countLines(data)
+	}
+	if edit {
+		if code := c.replace(m, preview); code != "" {
+			return nil, code
+		}
+	} else {
+		c.after = []byte(m.Content)
+	}
+	// checkAbsent intentionally carries no body. The controller renders and
+	// verifies the exact new content locally, while we bind only nonexistence.
+	if preview || m.PreviewDigest != "" {
+		a := m.PreviewArgs
+		a.FilePath, a.Encoding = c.preview.Path, "utf-8"
+		if m.CheckAbsent {
+			a.Content, a.NewString, a.ReplaceAll = "", "", false
+		}
+		raw, _ := json.Marshal(struct {
+			Scope string
+			Args  PreviewArgs
+		}{m.Scope, a})
+		c.preview.PreviewDigest = fmt.Sprintf("%x", sha256.Sum256(raw))
+		if m.PreviewDigest != "" && m.PreviewDigest != c.preview.PreviewDigest {
+			return nil, "invalid_arguments"
+		}
+	}
+	c.describeChanges(preview && !m.CheckAbsent)
+	return c, ""
+}
+
+func (m Mutation) Preview(root *os.Root, cfg config.WorkspaceConfig) (*Preview, string) {
+	c, code := m.prepare(root, cfg, true)
+	if code != "" {
+		return nil, code
+	}
+	return &c.preview, ""
+}
+
+func WriteWithPolicy(root *os.Root, args WriteArgs, policy config.WritePolicy) WriteResult {
+	return args.Mutation().Commit(context.Background(), root, config.WorkspaceConfig{Write: policy})
 }
 
 func writeFailure(code string) WriteResult {
 	return WriteResult{Result: Result{ExitCode: -1, Error: code}}
 }
 
-// WriteWithPolicy performs a precondition-guarded UTF-8 file write confined to os.Root.
-// Callers MUST specify either IfAbsent=true (exclusive create) OR ExpectedFile (optimistic lock overwrite).
-func WriteWithPolicy(root *os.Root, args WriteArgs, policy config.WritePolicy) WriteResult {
-	if !policy.Enabled {
-		return writeFailure("write_disabled")
+func (m Mutation) Commit(ctx context.Context, root *os.Root, cfg config.WorkspaceConfig) WriteResult {
+	if ctx.Err() != nil {
+		return writeFailure("exec_cancelled")
 	}
-	if args.Encoding != "" && !strings.EqualFold(args.Encoding, "utf-8") {
-		return writeFailure("unsupported_encoding")
-	}
-	if args.IfAbsent && args.ExpectedFile != nil {
-		return writeFailure("invalid_precondition")
-	}
-	if !args.IfAbsent && args.ExpectedFile == nil {
-		return writeFailure("precondition_required")
-	}
-	maxBytes := policy.MaxFileBytes
-	if maxBytes <= 0 {
-		maxBytes = config.DefaultWriteMaxFileBytes
-	}
-	data := []byte(args.Content)
-	if len(data) > maxBytes {
-		return writeFailure("file_too_large")
-	}
-	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-		return writeFailure("unsupported_content")
-	}
-
-	name, ok := localPath(args.FilePath)
-	if !ok {
-		return writeFailure("path_forbidden")
-	}
-	slashPath := filepath.ToSlash(name)
-	if matchesDenyGlobs(slashPath, policy.DenyGlobs) {
-		return writeFailure("path_forbidden")
-	}
-
-	if args.ExpectedFile != nil {
-		expName, expOK := localPath(args.ExpectedFile.Path)
-		if !expOK || expName != name || !validHexSHA256(args.ExpectedFile.SHA256) {
-			return writeFailure("invalid_precondition")
-		}
-	}
-
-	if err := ensureParentChain(root, name, policy.AllowCreateParents); err != nil {
-		if errors.Is(err, errParentMissing) {
-			return writeFailure("parent_not_found")
-		}
-		return writeFailure("file_unavailable")
-	}
-
-	newSum := sha256.Sum256(data)
-	newSHA := hex.EncodeToString(newSum[:])
-	total := countLines(data)
-	snap := &Snapshot{
-		Path:       "@workspace/" + slashPath,
-		SHA256:     newSHA,
-		TotalLines: total,
-		SizeBytes:  int64(len(data)),
-	}
-	if total > 0 {
-		snap.StartLine = 1
-		snap.EndLine = total
-	}
-
-	if args.IfAbsent {
-		if info, err := root.Lstat(name); err == nil {
-			if isReparseOrSymlink(info) {
-				return writeFailure("path_forbidden")
-			}
-			return writeFailure("file_already_exists")
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return writeFailure("file_unavailable")
-		}
-		f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if err != nil {
-			if errors.Is(err, os.ErrExist) {
-				return writeFailure("file_already_exists")
-			}
-			return writeFailure("file_unavailable")
-		}
-		if _, err := f.Write(data); err != nil {
-			_ = f.Close()
-			_ = root.Remove(name)
-			return writeFailure("write_failed")
-		}
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			_ = root.Remove(name)
-			return writeFailure("write_failed")
-		}
-		if err := f.Close(); err != nil {
-			_ = root.Remove(name)
-			return writeFailure("write_failed")
-		}
-		return WriteResult{
-			Result:   Result{ExitCode: 0, Output: fmt.Sprintf("created %s (%d bytes)", snap.Path, len(data))},
-			Snapshot: snap,
-			Created:  true,
-		}
-	}
-
-	// Overwrite mode: verify current file matches expected SHA-256 before writing temp file and again before swap.
-	beforeSHA, beforeInfo, code := verifyExistingVersion(root, name, args.ExpectedFile.SHA256, maxBytes)
+	c, code := m.prepare(root, cfg, false)
 	if code != "" {
 		return writeFailure(code)
 	}
-
-	tmpName := tempSiblingName(name)
-	tmpFile, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, beforeInfo.Mode().Perm())
-	if err != nil {
-		return writeFailure("write_failed")
+	if ctx.Err() != nil {
+		return writeFailure("exec_cancelled")
 	}
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = root.Remove(tmpName)
+	if m.CheckAbsent && cfg.Write.AllowCreateParents {
+		if err := ensureParentChain(root, c.name, true); err != nil {
+			return writeFailure("file_unavailable")
 		}
-	}()
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		return writeFailure("write_failed")
 	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return writeFailure("write_failed")
+	if code := c.publish(ctx, root); code != "" {
+		return writeFailure(m.failureCode(code))
 	}
-	if err := tmpFile.Close(); err != nil {
-		return writeFailure("write_failed")
+	snap := &Snapshot{Path: c.preview.Path, SHA256: fmt.Sprintf("%x", sha256.Sum256(c.after)), SizeBytes: int64(len(c.after)), TotalLines: countLines(c.after)}
+	if snap.TotalLines > 0 && m.Tool == "file_write" {
+		snap.StartLine, snap.EndLine = 1, snap.TotalLines
 	}
-
-	// Re-verify right before atomic replacement to narrow the TOCTOU window.
-	if _, _, code := verifyExistingVersion(root, name, args.ExpectedFile.SHA256, maxBytes); code != "" {
-		return writeFailure(code)
+	action := "updated"
+	if m.CheckAbsent {
+		action = "created"
 	}
-	if err := root.Rename(tmpName, name); err != nil {
-		return writeFailure("write_failed")
-	}
-	cleanupTmp = false
-
 	return WriteResult{
-		Result:         Result{ExitCode: 0, Output: fmt.Sprintf("updated %s (%d bytes)", snap.Path, len(data))},
-		Snapshot:       snap,
-		Overwritten:    true,
-		PreviousSHA256: beforeSHA,
+		Result:   Result{Output: fmt.Sprintf("%s %s (%d bytes)", action, snap.Path, len(c.after))},
+		Snapshot: snap, Created: m.CheckAbsent, Overwritten: !m.CheckAbsent, PreviousSHA256: c.preview.SHA256,
+		BytesWritten: len(c.after), Replacements: c.preview.ReplacementCount, ReplaceAll: m.ReplaceAll,
+		LineEdits: c.edits, LineStats: &c.stats,
 	}
 }
 
-func verifyExistingVersion(root *os.Root, name, expectedSHA string, maxBytes int) (string, os.FileInfo, string) {
+func (c *change) publish(ctx context.Context, root *os.Root) string {
+	tmp := filepath.Join(filepath.Dir(c.name), ".proxy-tmp-"+rand.Text())
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, c.mode)
+	if err != nil {
+		return "write_failed"
+	}
+	defer root.Remove(tmp)
+	if _, err = f.Write(c.after); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err != nil || closeErr != nil {
+		return "write_failed"
+	}
+	// Recheck after staging. Once committed, a concurrent cancel must never
+	// convert the successful receipt into a cancellation.
+	if c.preview.Exists {
+		if _, _, code := existingFile(root, c.name, c.preview.SHA256, c.limit); code != "" {
+			return code
+		}
+	}
+	if ctx.Err() != nil {
+		return "exec_cancelled"
+	}
+	if !c.preview.Exists {
+		// Atomic exclusive publish. Link cannot replace a concurrent creator.
+		err = root.Link(tmp, c.name)
+		if errors.Is(err, os.ErrExist) {
+			return "file_already_exists"
+		}
+	} else {
+		err = root.Rename(tmp, c.name)
+	}
+	if err != nil {
+		return "write_failed"
+	}
+	return ""
+}
+
+func existingFile(root *os.Root, name, expectedSHA string, limit int) ([]byte, os.FileInfo, string) {
 	if _, err := root.Lstat(name); errors.Is(err, os.ErrNotExist) {
-		return "", nil, "file_not_found"
+		return nil, nil, "file_not_found"
 	}
 	f, info, ok := openRegular(root, name)
 	if !ok {
-		return "", nil, "file_unavailable"
+		return nil, nil, "file_unavailable"
 	}
 	defer f.Close()
-	existing, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
 	if err != nil {
-		return "", nil, "file_unavailable"
+		return nil, nil, "file_unavailable"
 	}
-	if len(existing) > maxBytes {
-		return "", nil, "file_too_large"
+	if len(data) > limit {
+		return nil, nil, "file_too_large"
 	}
-	sum := sha256.Sum256(existing)
-	actual := hex.EncodeToString(sum[:])
-	if !strings.EqualFold(actual, expectedSHA) {
-		return "", nil, "file_modified_since_read"
+	if !strings.EqualFold(fmt.Sprintf("%x", sha256.Sum256(data)), expectedSHA) {
+		return nil, nil, "file_modified_since_read"
 	}
-	return actual, info, ""
-}
-
-func tempSiblingName(localName string) string {
-	dir := filepath.Dir(localName)
-	base := ".proxy-tmp-" + rand.Text()
-	if dir == "." || dir == "" {
-		return base
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		return nil, nil, "unsupported_encoding"
 	}
-	return filepath.Join(dir, base)
+	return data, info, ""
 }
 
 func validHexSHA256(s string) bool {

@@ -15,6 +15,7 @@ const (
 	opRegister = "link.register"
 	opDevices  = "/api/devices"
 	opDescribe = "/api/tools/describe"
+	opPreview  = "/api/tools/preview"
 	opInvoke   = "/api/tools/invoke"
 	opCancel   = "/api/tools/cancel"
 	opStatus   = "/api/tools/status"
@@ -50,6 +51,8 @@ const (
 	opComputerInterrupt = "/api/computer/interrupt"
 
 	maxInvokePayloadBytes = 32 << 10
+	maxWritePayloadBytes  = (24 << 20) + (64 << 10)
+	maxEditPayloadBytes   = 8 << 20
 	maxRemotePayloadBytes = 256 << 10
 	maxInFlightRequests   = 256
 )
@@ -64,6 +67,7 @@ type frame struct {
 	Type     string          `json:"type"`
 	ID       string          `json:"id"`
 	Protocol string          `json:"toolProtocol,omitempty"`
+	Tools    []string        `json:"tools,omitzero"`
 	Target   string          `json:"targetDeviceId,omitempty"`
 	Actor    *actor          `json:"actor,omitempty"`
 	Payload  json.RawMessage `json:"payload,omitempty"`
@@ -105,14 +109,15 @@ type interruptPayload struct {
 
 // DeviceEntry represents a paired device row returned by Gateway /api/devices.
 type DeviceEntry struct {
-	DeviceID     string `json:"deviceId"`
-	DeviceName   string `json:"deviceName"`
-	ReportedName string `json:"reportedName,omitempty"`
-	DeviceAlias  string `json:"deviceAlias,omitempty"`
-	Status       string `json:"status"`
-	Source       string `json:"source,omitempty"`
-	ToolProtocol string `json:"toolProtocol,omitempty"`
-	LastSeenAt   int64  `json:"lastSeenAt,omitempty"`
+	DeviceID     string   `json:"deviceId"`
+	DeviceName   string   `json:"deviceName"`
+	ReportedName string   `json:"reportedName,omitempty"`
+	DeviceAlias  string   `json:"deviceAlias,omitempty"`
+	Status       string   `json:"status"`
+	Source       string   `json:"source,omitempty"`
+	ToolProtocol string   `json:"toolProtocol,omitempty"`
+	Tools        []string `json:"tools,omitzero"`
+	LastSeenAt   int64    `json:"lastSeenAt,omitempty"`
 }
 
 func (f frame) fail(code int, kind string) frame {

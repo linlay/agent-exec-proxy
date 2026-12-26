@@ -35,11 +35,13 @@ type ShellFacts struct {
 }
 
 type SandboxFacts struct {
-	Backend   string `json:"backend"`
-	Available bool   `json:"available"`
-	Policy    string `json:"policy"`
-	Enforced  bool   `json:"enforced"`
-	Detail    string `json:"detail,omitempty"`
+	FSReadIsolated  bool   `json:"fsReadIsolated"`
+	FSWriteIsolated bool   `json:"fsWriteIsolated"`
+	Backend         string `json:"backend"`
+	Available       bool   `json:"available"`
+	Policy          string `json:"policy"`
+	Enforced        bool   `json:"enforced"`
+	Detail          string `json:"detail,omitempty"`
 }
 
 type RuntimeFacts struct {
@@ -48,6 +50,7 @@ type RuntimeFacts struct {
 	DefaultCWD     string       `json:"defaultCwd"`
 	Shell          ShellFacts   `json:"shell"`
 	Sandbox        SandboxFacts `json:"sandbox"`
+	MaxWriteBytes  int          `json:"maxWriteBytes,omitempty"`
 	MaxTimeoutSecs int          `json:"maxTimeoutSeconds"`
 	MaxOutputBytes int          `json:"maxOutputBytes"`
 	MaxConcurrency int          `json:"maxConcurrency"`
@@ -115,16 +118,33 @@ func New(cfg config.ExecConfig, workspaceRoot, stateDir, configPath string) *Run
 }
 
 func (r *Runner) Facts() RuntimeFacts {
+	sandbox := r.sandbox.facts
+	sandbox.FSReadIsolated = r.isolated()
+	sandbox.FSWriteIsolated = r.isolated()
 	return RuntimeFacts{
 		OS:             runtime.GOOS,
 		Arch:           runtime.GOARCH,
 		DefaultCWD:     "@workspace",
 		Shell:          r.shell.facts,
-		Sandbox:        r.sandbox.facts,
+		Sandbox:        sandbox,
 		MaxTimeoutSecs: r.cfg.MaxTimeoutSeconds,
 		MaxOutputBytes: r.cfg.MaxOutputBytes,
 		MaxConcurrency: r.cfg.MaxConcurrency,
 	}
+}
+
+func (r *Runner) isolated() bool {
+	sb := r.sandbox.facts
+	return sb.Available && sb.Enforced && sb.Policy == config.SandboxPolicyRequired &&
+		(sb.Backend == "seatbelt" || sb.Backend == "bwrap")
+}
+
+// RemoteAvailable is stricter than legacy local policy. Never negotiate
+// unsandboxed commands, or execute a shell changed since the runner probe.
+func (r *Runner) RemoteAvailable() bool {
+	ok, _ := r.Available()
+	return ok && r.isolated() && r.shell.facts.ExecutableSHA256 != "" &&
+		fileSHA256(r.shell.executable) == r.shell.facts.ExecutableSHA256
 }
 
 // Available reports whether foreground execution is enabled and satisfies local shell and sandbox policy.

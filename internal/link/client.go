@@ -141,14 +141,16 @@ func (c *Client) register(ctx context.Context, conn *websocket.Conn, subject str
 		return nil, err
 	}
 	desired := c.desiredProtocol()
-	req := frame{Frame: "request", Type: opRegister, ID: reqID, Protocol: desired, Payload: payload}
+	sess := newSession(c.cfg, subject, reg.DeviceID, rand.Text(), desired, c.root, c.receipts, c.runner, c.capabilities, c.remote)
+	req := frame{Frame: "request", Type: opRegister, ID: reqID, Protocol: desired, Tools: sess.offeredTools(), Payload: payload}
 	if err := wsjson.Write(ctx, conn, req); err != nil {
 		return nil, errors.New("device registration send failed")
 	}
 	var ack frame
 	var data struct {
 		actor
-		Protocol string `json:"toolProtocol"`
+		Protocol string          `json:"toolProtocol"`
+		Tools    json.RawMessage `json:"tools"`
 	}
 	if wsjson.Read(ctx, conn, &ack) != nil ||
 		ack.Frame != "response" ||
@@ -165,13 +167,21 @@ func (c *Client) register(ctx context.Context, conn *websocket.Conn, subject str
 	if data.Protocol != desired {
 		return nil, errors.New("gateway did not accept requested tool protocol")
 	}
+	if data.Tools != nil {
+		var accepted []string
+		if len(data.Tools) > 1024 || json.Unmarshal(data.Tools, &accepted) != nil || accepted == nil {
+			return nil, errors.New("invalid gateway tool acknowledgement")
+		}
+		sess.acceptTools(accepted)
+	}
 	if reg.DeviceID == "" {
 		reg.DeviceID = data.Device
 		if err := c.registrations.Save(c.cfg.GatewayURL, subject, reg); err != nil {
 			return nil, err
 		}
 	}
-	return newSession(c.cfg, subject, reg.DeviceID, rand.Text(), desired, c.root, c.receipts, c.runner, c.capabilities, c.remote), nil
+	sess.device = reg.DeviceID
+	return sess, nil
 }
 
 // Connect maintains one authenticated Link session until disconnected, token changes, or ctx cancels.
@@ -308,7 +318,13 @@ func (c *Client) Connect(ctx context.Context) error {
 			// side effects finish committing their receipts across a disconnect.
 			execCtx := connCtx
 			if inbound.Type == opInvoke {
-				execCtx = ctx
+				// Ordinary calls are small. Keep searches tied to this
+				// connection so an interrupted scan cannot delay reconnect.
+				var header struct{ Tool string }
+				if len(inbound.Payload) > maxInvokePayloadBytes || (json.Unmarshal(inbound.Payload, &header) == nil &&
+					(header.Tool == "file_write" || header.Tool == "file_edit" || header.Tool == "bash")) {
+					execCtx = ctx
+				}
 			}
 			resp := sess.handle(execCtx, inbound)
 			if connCtx.Err() == nil {

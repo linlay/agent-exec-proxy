@@ -23,6 +23,8 @@ func run(args []string) int {
 		return cmdLogout(args[1:])
 	case "whoami":
 		return cmdWhoami(args[1:])
+	case "access":
+		return cmdAccess(args[1:])
 	case "devices":
 		return cmdDevices(args[1:])
 	case "grant":
@@ -64,6 +66,7 @@ Commands:
   logout     Revoke refresh token (if configured) and clear local credentials
   whoami     Display current authenticated account and token status
   devices    Manage authorized controller devices (list | allow | revoke)
+  access     Show or replace workspace tool permissions (show | set -tools ...)
   grant      Manage time-bounded remote capability grants (list | add | revoke)
   sessions   List live remote sessions from the running local proxy daemon
   kick       Emergency kill-switch to immediately terminate active remote sessions

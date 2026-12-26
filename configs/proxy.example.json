@@ -22,6 +22,8 @@
       "maxFileBytes": 1048576,
       "maxPageBytes": 65536
     },
+    "search": { "enabled": false },
+    "edit": { "enabled": false },
     "write": {
       "enabled": false,
       "maxFileBytes": 1048576,

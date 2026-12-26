@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -90,10 +91,21 @@ type AuthConfig struct {
 }
 
 type WorkspaceConfig struct {
-	ID    string      `json:"id"`
-	Root  string      `json:"root"`
-	Read  ReadPolicy  `json:"read,omitempty"`
-	Write WritePolicy `json:"write,omitempty"`
+	ID     string       `json:"id"`
+	Root   string       `json:"root"`
+	Read   ReadPolicy   `json:"read,omitempty"`
+	Search SearchPolicy `json:"search,omitempty"`
+	Edit   EditPolicy   `json:"edit,omitempty"`
+	Write  WritePolicy  `json:"write,omitempty"`
+}
+
+type SearchPolicy struct {
+	Enabled     bool   `json:"enabled"`
+	RipgrepPath string `json:"ripgrepPath,omitempty"`
+}
+
+type EditPolicy struct {
+	Enabled bool `json:"enabled"`
 }
 
 type ReadPolicy struct {
@@ -229,6 +241,10 @@ func (c Config) ReadEnabled() bool {
 	return c.Workspace.Read.Enabled == nil || *c.Workspace.Read.Enabled
 }
 
+func (c Config) SearchEnabled() bool { return c.Workspace.Search.Enabled }
+
+func (c Config) EditEnabled() bool { return c.Workspace.Edit.Enabled }
+
 func (c Config) WriteEnabled() bool {
 	return c.Workspace.Write.Enabled
 }
@@ -255,7 +271,7 @@ func (c Config) WantsRemoteProtocol() bool {
 }
 
 func (c Config) WantsExecProtocol() bool {
-	return c.WriteEnabled() || c.ExecEnabled() || c.WantsRemoteProtocol()
+	return c.SearchEnabled() || c.EditEnabled() || c.WriteEnabled() || c.ExecEnabled() || c.WantsRemoteProtocol()
 }
 
 func (c Config) ConsentRequired() bool {
@@ -419,8 +435,13 @@ func (c *Config) applyToolDefaultsAndValidate() error {
 	if c.Workspace.Write.MaxFileBytes < 1024 || c.Workspace.Write.MaxFileBytes > 4<<20 {
 		return errors.New("workspace.write.maxFileBytes must be between 1 KiB and 4 MiB")
 	}
+	if p := c.Workspace.Search.RipgrepPath; p != "" {
+		if err := validateCleanLocalAbsolutePath(p, "workspace.search.ripgrepPath"); err != nil {
+			return err
+		}
+	}
 	for _, pattern := range c.Workspace.Write.DenyGlobs {
-		if strings.TrimSpace(pattern) == "" || len(pattern) > 256 {
+		if _, err := path.Match(pattern, ""); err != nil || strings.TrimSpace(pattern) == "" || len(pattern) > 256 {
 			return errors.New("invalid workspace.write.denyGlobs pattern")
 		}
 	}

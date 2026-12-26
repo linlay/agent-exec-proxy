@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/linlay/agent-exec-proxy/internal/config"
 	"github.com/linlay/agent-exec-proxy/internal/consent"
+	"github.com/linlay/agent-exec-proxy/internal/state"
 )
 
 func TestCLIInitDevicesAndCheckFlow(t *testing.T) {
@@ -24,6 +26,18 @@ func TestCLIInitDevicesAndCheckFlow(t *testing.T) {
 	}); code != 0 {
 		t.Fatalf("init failed with code %d", code)
 	}
+
+	lock, err := state.AcquireLock(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"devices", "list", "-config", cfgPath}); code == 0 {
+		t.Error("directory query should not replace a running registration")
+	}
+	if code := run([]string{"access", "show", "-config", cfgPath}); code != 0 {
+		t.Error("offline access should still work")
+	}
+	lock.Close()
 
 	// check fails before authorizing at least one controller device.
 	if code := run([]string{"check", "-config", cfgPath}); code == 0 {
@@ -99,5 +113,31 @@ func TestCLIInitDevicesAndCheckFlow(t *testing.T) {
 	}
 	if code := run([]string{"check", "-config", cfgPath}); code == 0 {
 		t.Fatalf("expected check to fail after revoking last controller")
+	}
+}
+
+func TestAccessReplacesLocalPermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "proxy.json")
+	if run([]string{"init", "-config", path, "-state-dir", t.TempDir(), "-workspace-root", t.TempDir()}) != 0 {
+		t.Fatal("init")
+	}
+	if run([]string{"access", "show", "-config", path}) != 0 {
+		t.Fatal("show before login")
+	}
+	if run([]string{"devices", "allow", "-config", path, "1a"}) != 0 {
+		t.Fatal("allow")
+	}
+	set := func(list string) int { return run([]string{"access", "set", "-config", path, "-tools", list}) }
+	for _, name := range []string{"exec", "edit", "write", "search", "read", "none"} {
+		if set(name) != 0 || set("read,unknown") == 0 || set("") == 0 {
+			t.Fatal("invalid argument handling")
+		}
+		cfg, err := config.Load(path)
+		if err != nil || len(cfg.AllowedDevices) != 1 || cfg.AllowedDevices[0] != "1a" ||
+			cfg.ReadEnabled() != (name == "read") || cfg.SearchEnabled() != (name == "search") ||
+			cfg.WriteEnabled() != (name == "write") || cfg.EditEnabled() != (name == "edit") ||
+			cfg.ExecEnabled() != (name == "exec") || cfg.WantsExecProtocol() != (name != "read" && name != "none") {
+			t.Fatalf("permission mismatch %s %v %+v", name, err, cfg.Workspace)
+		}
 	}
 }

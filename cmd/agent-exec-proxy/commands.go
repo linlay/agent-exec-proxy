@@ -33,6 +33,7 @@ import (
 	"github.com/linlay/agent-exec-proxy/internal/state"
 	"github.com/linlay/agent-exec-proxy/internal/telemetry"
 	"github.com/linlay/agent-exec-proxy/internal/transfer"
+	"github.com/linlay/agent-exec-proxy/internal/workspace"
 )
 
 func resolveConfigPath(explicit string, systemScope bool) (string, error) {
@@ -423,6 +424,14 @@ func cmdDevices(args []string) int {
 
 	switch sub {
 	case "list":
+		// The gateway replaces an existing connection with the same device
+		// ID. Do not disconnect a live daemon for a directory query.
+		lock, err := state.AcquireLock(cfg.StateDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cannot query directory: %v. Use access show for offline permissions.\n", err)
+			return 1
+		}
+		defer lock.Close()
 		mgr := identity.NewManager(cfg.Auth, identity.NewCredentialStore(cfg.StateDir), identity.ManagerOptions{
 			ExpectedSubject: cfg.ExpectedSubject,
 		})
@@ -478,6 +487,7 @@ func cmdDevices(args []string) int {
 			fmt.Fprintf(os.Stderr, "save config: %v\n", err)
 			return 1
 		}
+		fmt.Fprintln(os.Stderr, restartNotice)
 		fmt.Printf("Updated allowedDevices in %s: %v\n", cfgPath, cfg.AllowedDevices)
 		return 0
 
@@ -512,11 +522,16 @@ func cmdCheck(args []string) int {
 		return 1
 	}
 	_ = root.Close()
+	if cfg.SearchEnabled() && workspace.NewSearcher(cfg.Workspace.Search, cfg.Workspace.Root) == nil {
+		fmt.Fprintln(os.Stderr, "workspace.search is enabled but no compatible rg is available outside this workspace. Set workspace.search.ripgrepPath or disable search.")
+		return 1
+	}
+	fmt.Printf("Workspace tools (configured) read=%t search=%t write=%t edit=%t exec=%t\n", cfg.ReadEnabled(), cfg.SearchEnabled(), cfg.WriteEnabled(), cfg.EditEnabled(), cfg.ExecEnabled())
 	mode := "read-only"
 	if cfg.WantsRemoteProtocol() {
 		mode = "remote-v2-enabled"
 	} else if cfg.WantsExecProtocol() {
-		mode = "exec-enabled"
+		mode = "workspace-exec-v1"
 	}
 	if cfg.ExecEnabled() {
 		fmt.Fprintln(os.Stderr, execWarning)
@@ -591,6 +606,12 @@ func cmdDoctor(args []string) int {
 	facts := runner.Facts()
 	fmt.Printf("Config:   OK (%s)\n", cfgPath)
 	fmt.Printf("Identity: %s (subject=%s)\n", snap.Status, snap.Subject)
+	fmt.Printf("Workspace %s read=%t search=%t write=%t edit=%t exec=%t\n", cfg.Workspace.ID, cfg.ReadEnabled(), cfg.SearchEnabled(), cfg.WriteEnabled(), cfg.EditEnabled(), cfg.ExecEnabled())
+	for _, health := range caps.Report() {
+		if health.Enabled && !health.Available && (health.Name == "workspace.search" || health.Name == "exec.shell") {
+			fmt.Printf("%s unavailable (%s)\n", health.Name, health.Detail)
+		}
+	}
 	fmt.Printf("Devices:  %d authorized controllers, %d active remote grants\n", len(cfg.AllowedDevices), len(activeGrants))
 	if cfg.ExecEnabled() {
 		fmt.Fprintln(os.Stderr, execWarning)
@@ -789,6 +810,9 @@ func cmdServe(args []string) int {
 		logger.Info("agent-exec-proxy starting",
 			"version", buildinfo.Version,
 			"workspaceId", cfg.Workspace.ID,
+			"readEnabled", cfg.ReadEnabled(),
+			"searchEnabled", cfg.SearchEnabled(),
+			"editEnabled", cfg.EditEnabled(),
 			"writeEnabled", cfg.WriteEnabled(),
 			"execEnabled", cfg.ExecEnabled(),
 			"remoteEnabled", cfg.WantsRemoteProtocol(),
@@ -859,7 +883,18 @@ func buildCapabilities(cfg config.Config, runner *execrunner.Runner, remote *lin
 		Enabled:   cfg.WriteEnabled(),
 		Available: cfg.WriteEnabled(),
 	}))
+	reg.Register(capability.NewStaticProvider(capability.Health{
+		Name: "workspace.edit", Phase: 1, Enabled: cfg.EditEnabled(), Available: cfg.EditEnabled(),
+	}))
+	search := capability.Health{Name: "workspace.search", Phase: 1, Enabled: cfg.SearchEnabled(), Available: workspace.NewSearcher(cfg.Workspace.Search, cfg.Workspace.Root) != nil}
+	if search.Enabled && !search.Available {
+		search.Detail = "ripgrep_unavailable"
+	}
+	reg.Register(capability.NewStaticProvider(search))
 	execOK, execReason := runner.Available()
+	if execOK && !runner.RemoteAvailable() {
+		execOK, execReason = false, "isolated_shell_unavailable"
+	}
 	reg.Register(capability.NewStaticProvider(capability.Health{
 		Name:      "exec.shell",
 		Phase:     1,
