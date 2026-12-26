@@ -178,7 +178,7 @@ func (s *Searcher) candidates(ctx context.Context, dir, glob, typ string, single
 		if value != "" {
 			flags = append(flags, flag, value)
 		}
-		for _, deny := range []string{".git", ".ssh", ".aws", ".gnupg", ".kube", ".env", ".proxy-tmp-*"} {
+		for _, deny := range []string{".git", ".ssh", ".aws", ".gnupg", ".kube", ".env", ".proxy-tmp-*", ".proxy-xfer-*"} {
 			flags = append(flags, "--iglob", "!"+deny)
 		}
 		names, cut, err := s.run(ctx, dir, nil, maxCandidateBytes, append(flags, "--", ".")...)

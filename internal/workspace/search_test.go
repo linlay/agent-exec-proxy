@@ -36,7 +36,8 @@ func TestSensitivePolicy(t *testing.T) {
 	}
 	for _, path := range []string{".git/index", "sub/.GiT/config", ".ssh/file", ".aws/a", ".gnupg/a", ".kube/config", "foo/.docker/CONFIG.json",
 		".env", ".env.local", ".env.development", ".npmrc", ".netrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
-		"key.PEM", "a.p12", "a.PfX", "a.key", ".proxy-tmp-hidden", "~/abc", "../outside", "@runtime/x", "/tmp/f", "a:b", "a\\b", "f\n"} {
+		"key.PEM", "a.p12", "a.PfX", "a.key", ".proxy-tmp-hidden", "src/.PROXY-XFER-pending",
+		"~/abc", "../outside", "@runtime/x", "/tmp/f", "a:b", "a\\b", "f\n"} {
 		if _, ok := localPath(path); ok {
 			t.Errorf("accepted protected path %q", path)
 		}
@@ -52,6 +53,7 @@ func TestManagedSearch(t *testing.T) {
 		}
 	}
 	for _, p := range []string{".git/config", ".env", ".env.dev", "src/secret.PEM", ".ssh/conf", ".docker/config.json",
+		"src/.proxy-xfer-pending", "src/.proxy-tmp-pending",
 		"src/main.go", "src/sub/b.go", "src/main.txt", ".gitignore", ".env.example", "odd\nfile"} {
 		if err := r.WriteFile(filepath.FromSlash(p), []byte("header\nNeedle1\nnext\nneedle2\n"), 0600); err != nil && p != "odd\nfile" {
 			t.Fatal(err)

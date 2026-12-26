@@ -44,7 +44,8 @@ func protectedPath(rel string) bool {
 			return true
 		case ".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults":
 		default:
-			if strings.HasPrefix(part, ".env.") || strings.HasPrefix(part, ".proxy-tmp-") ||
+			if strings.HasPrefix(part, ".env.") ||
+				strings.HasPrefix(part, ".proxy-tmp-") || strings.HasPrefix(part, ".proxy-xfer-") ||
 				(previous == ".docker" && part == "config.json") ||
 				strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".key") ||
 				strings.HasSuffix(part, ".p12") || strings.HasSuffix(part, ".pfx") {
